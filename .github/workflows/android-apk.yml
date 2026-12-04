@@ -54,7 +54,7 @@ jobs:
         run: ./gradlew --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
 
       - name: Save debug APK artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: aftertone-debug-${{ github.run_number }}
           path: app/build/outputs/apk/debug/app-debug.apk
@@ -150,7 +150,7 @@ jobs:
           sha256sum Aftertone.apk | tee Aftertone.apk.sha256
 
       - name: Save release APK artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: aftertone-release-${{ github.run_number }}
           path: |
