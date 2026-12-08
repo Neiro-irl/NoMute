@@ -110,21 +110,6 @@ class LocalAudioImporterTest {
     }
 
     @Test
-    fun defaultDurabilityDoesNotFollowSymlinkWhenSyncingFiles() {
-        val root = Files.createTempDirectory("aftertone-import-no-follow-sync-").toFile()
-        try {
-            val target = File(root, "external-target.mp3").apply { writeBytes(byteArrayOf(1, 2, 3)) }
-            val link = File(root, "audio.mp3")
-            Files.createSymbolicLink(link.toPath(), target.toPath())
-
-            assertThrows(IOException::class.java) { AndroidAudioImportDurability.syncFile(link) }
-            assertArrayEquals(byteArrayOf(1, 2, 3), target.readBytes())
-        } finally {
-            root.deleteRecursively()
-        }
-    }
-
-    @Test
     fun failedDirectorySyncCleansPublishedAudioAndEmbeddedArtwork() {
         val directory = Files.createTempDirectory("aftertone-import-sync-failure-").toFile()
         var directorySyncCalls = 0

@@ -7,10 +7,8 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.RandomAccessFile
 import java.nio.channels.FileChannel
-import java.nio.file.LinkOption
-import java.nio.file.Path
-import java.nio.file.SecureDirectoryStream
 import java.nio.file.StandardOpenOption
 import java.util.UUID
 
@@ -24,36 +22,16 @@ private val mimeTypesAllowedForContentProbe = setOf(
 
 internal interface AudioImportDurability {
     fun syncFile(file: File)
-
-    fun syncFile(file: File, channel: FileChannel) {
-        syncFile(file)
-        channel.force(true)
-    }
-
     fun syncDirectory(directory: File)
-
-    fun syncDirectory(directory: File, openedDirectory: SecureDirectoryStream<Path>) {
-        if (!PrivateAudioPath.isSameDirectory(directory, openedDirectory)) {
-            throw IOException("The directory path no longer identifies the opened directory.")
-        }
-        syncDirectory(directory)
-        if (!PrivateAudioPath.isSameDirectory(directory, openedDirectory)) {
-            throw IOException("The directory path changed while it was being synced.")
-        }
-    }
 }
 
 internal object AndroidAudioImportDurability : AudioImportDurability {
     override fun syncFile(file: File) {
-        FileChannel.open(file.toPath(), StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS).use { it.force(true) }
-    }
-
-    override fun syncFile(file: File, channel: FileChannel) {
-        channel.force(true)
+        RandomAccessFile(file, "rw").use { it.fd.sync() }
     }
 
     override fun syncDirectory(directory: File) {
-        FileChannel.open(directory.toPath(), StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS).use { it.force(true) }
+        FileChannel.open(directory.toPath(), StandardOpenOption.READ).use { it.force(true) }
     }
 }
 

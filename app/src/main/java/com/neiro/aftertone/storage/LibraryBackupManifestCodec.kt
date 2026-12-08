@@ -28,7 +28,7 @@ internal data class PortableLibraryBackupManifest(
 
 internal object LibraryBackupManifestCodec {
     private val magic = byteArrayOf(0x41, 0x46, 0x54, 0x52, 0x42, 0x4b, 0x55, 0x50) // AFTRBKUP
-    private const val VERSION = 1
+    private const val VERSION = 2
     private const val MAX_TRACKS = 20_000
     private const val MAX_PLAYLISTS = 2_000
     private const val MAX_PLAYLIST_TRACKS = 20_000
@@ -82,8 +82,9 @@ internal object LibraryBackupManifestCodec {
         val header = ByteArray(magic.size)
         try {
             input.readFully(header)
-            require(header.contentEquals(magic)) { "This is not an Aftertone backup archive." }
-            require(input.readInt() == VERSION) { "This backup version is not supported." }
+            require(header.contentEquals(magic)) { "This is not a NoMute backup archive." }
+            val manifestVersion = input.readInt()
+            require(manifestVersion in 1..VERSION) { "This backup version is not supported." }
             val stateLength = input.readInt()
             require(stateLength in 1..LibraryStateCodec.MAX_STATE_UTF8_BYTES && stateLength <= input.available()) {
                 "The backup library state is incomplete or too large."
@@ -100,6 +101,9 @@ internal object LibraryBackupManifestCodec {
             require(encodedState.length <= LibraryStateCodec.MAX_STATE_CHARS) { "The backup library state exceeds the supported size." }
             checkCancelled()
             val snapshot = LibraryStateCodec.decode(encodedState, checkCancelled)
+            require(manifestVersion != 1 || snapshot.playlists.none { it.artworkPath != null }) {
+                "Version 1 backup manifests cannot contain playlist artwork."
+            }
             validateState(snapshot, checkCancelled)
             requireStrictPropertyKeys(encodedState, snapshot, checkCancelled)
 
@@ -182,6 +186,11 @@ internal object LibraryBackupManifestCodec {
                     "The backup playlist contains duplicate or missing track references."
                 }
             }
+            playlist.artworkPath?.let { artworkPath ->
+                require(artworkPath == "playlist-artwork/${playlist.id}.img") {
+                    "The backup contains an invalid playlist artwork reference."
+                }
+            }
         }
     }
 
@@ -196,6 +205,10 @@ internal object LibraryBackupManifestCodec {
             checkCancelled()
             expectedNames += track.filePath
             track.artworkPath?.let(expectedNames::add)
+        }
+        snapshot.playlists.forEach { playlist ->
+            checkCancelled()
+            playlist.artworkPath?.let(expectedNames::add)
         }
         require(assets.size == expectedNames.size) { "The backup file list does not match its library." }
         val assetNames = hashSetOf<String>()
@@ -216,6 +229,14 @@ internal object LibraryBackupManifestCodec {
             }
         }
         require(assetNames == expectedNames) { "The backup is missing a referenced file or contains an unexpected file." }
+        val stagingFileNames = assets.map { asset ->
+            if (asset.entryName.startsWith("playlist-artwork/")) {
+                ".playlist-artwork-${asset.entryName.removePrefix("playlist-artwork/").removeSuffix(".img")}.img"
+            } else {
+                asset.entryName.substringAfter('/')
+            }
+        }.toSet()
+        require(stagingFileNames.size == assets.size) { "The backup contains assets with colliding staging file names." }
         require(total <= limits.maxTotalPayloadBytes) { "The backup payload exceeds the supported size." }
     }
 
@@ -291,6 +312,11 @@ internal object LibraryBackupManifestCodec {
         }
         name.startsWith("artwork/") -> {
             val base = runCatching { portableName(name, "artwork/") }.getOrNull() ?: return false
+            val id = base.removeSuffix(".img")
+            validId.matches(id) && base == "$id.img"
+        }
+        name.startsWith("playlist-artwork/") -> {
+            val base = runCatching { portableName(name, "playlist-artwork/") }.getOrNull() ?: return false
             val id = base.removeSuffix(".img")
             validId.matches(id) && base == "$id.img"
         }

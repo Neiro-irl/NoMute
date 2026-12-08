@@ -4,9 +4,11 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.net.Uri
 import android.os.storage.StorageManager
+import com.neiro.aftertone.model.LibraryCollectionStateDecodeException
 import com.neiro.aftertone.model.LibrarySnapshot
 import com.neiro.aftertone.model.LibraryStateCodec
 import com.neiro.aftertone.model.Playlist
+import com.neiro.aftertone.model.PlaylistArtworkFileName
 import com.neiro.aftertone.model.PrivateAudioPath
 import com.neiro.aftertone.model.TrackArtworkFileName
 import com.neiro.aftertone.model.Track
@@ -15,13 +17,8 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
-import java.nio.ByteBuffer
-import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.LinkOption
-import java.nio.file.Path
-import java.nio.file.SecureDirectoryStream
-import java.nio.file.StandardOpenOption
 import java.util.LinkedHashSet
 import java.util.Locale
 import java.util.UUID
@@ -75,6 +72,9 @@ class LocalLibraryRepository internal constructor(
     private var preparedArchiveSweepComplete = false
     private var importArtifactSweepComplete = false
 
+    internal val latestRecoveryDiagnostic: LibraryRecoveryDiagnostic?
+        get() = restoreTransaction.latestRecoveryDiagnostic
+
     @Synchronized
     fun load(): LibrarySnapshot = synchronized(importArtifactLock) {
         if (!preparedArchiveSweepComplete) {
@@ -91,14 +91,20 @@ class LocalLibraryRepository internal constructor(
             } else {
                 restoreActionGate.adoptPendingCleanup(pendingTransactionId)
             }
-        } catch (_: Exception) {
+        } catch (error: Exception) {
+            if (restoreTransaction.latestRecoveryDiagnostic == null) {
+                restoreTransaction.recordRecoveryFailure(LibraryRecoveryStage.UNKNOWN, error)
+            }
             if (restoreActionGate.pendingCleanupTransactionId == null) {
                 restoreActionGate.adoptPendingCleanup(RestoreActionGate.RECOVERY_PENDING_ID)
             }
         }
+        var failureStage = LibraryRecoveryStage.READ_LIBRARY_STATE
         val snapshot = try {
-            decodeStoredSnapshot(stateStore.read())
+            val encodedState = stateStore.read()
+            decodeStoredSnapshot(encodedState) { stage -> failureStage = stage }
         } catch (error: Exception) {
+            restoreTransaction.recordRecoveryFailure(failureStage, error)
             if (restoreActionGate.pendingCleanupTransactionId == null) {
                 restoreActionGate.adoptPendingCleanup(RestoreActionGate.RECOVERY_PENDING_ID)
             }
@@ -140,25 +146,15 @@ class LocalLibraryRepository internal constructor(
                 }
                 ensureAudioDirectory()
                 ensureCacheDirectory()
-                archiveFile = PreparedBackupArchiveFiles.archiveFile(appContext.cacheDir, id)
-                val (stagedArchive, summary) = PreparedBackupArchiveFiles.createAndWriteAndValidate(
-                    cacheDirectory = appContext.cacheDir,
-                    id = id,
-                    durability = SystemRestoreFileDurability,
-                    writeArchive = { output ->
-                        LibraryBackupArchive.stageArchiveToStream(
-                            input = source,
-                            output = output,
-                            availableBytes = ::availableBytes,
-                            checkCancelled = checkCancelled,
-                            onProgress = onProgress,
-                        )
-                    },
-                    validateArchive = { archive ->
-                        LibraryBackupArchive.inspect(archive, checkCancelled = checkCancelled)
-                    },
-                )
+                val stagedArchive = PreparedBackupArchiveFiles.create(appContext.cacheDir, id)
                 archiveFile = stagedArchive
+                val summary = LibraryBackupArchive.stageAndInspectArchive(
+                    input = source,
+                    destination = stagedArchive,
+                    availableBytes = ::availableBytes,
+                    checkCancelled = checkCancelled,
+                    onProgress = onProgress,
+                )
                 if (availableBytes() < addReservedSpace(summary.payloadBytes)) {
                     throw IOException("There is not enough free space to restore this archive safely.")
                 }
@@ -506,7 +502,16 @@ class LocalLibraryRepository internal constructor(
 
     @Synchronized
     fun removePlaylist(playlistId: String): LibrarySnapshot = synchronized(importArtifactLock) {
-        persist(load().removePlaylist(playlistId))
+        val current = load()
+        val removed = current.playlists.firstOrNull { it.id == playlistId } ?: return@synchronized current
+        val updated = persist(current.removePlaylist(playlistId))
+        removed.artworkPath?.let { artworkPath ->
+            if (updated.playlists.none { it.artworkPath == artworkPath }) {
+                runCatching { deleteOwnedPlaylistArtworkFile(removed.id, artworkPath) }
+                    .onFailure { importArtifactSweepComplete = false }
+            }
+        }
+        updated
     }
 
     @Synchronized
@@ -569,11 +574,45 @@ class LocalLibraryRepository internal constructor(
         savedSnapshot
     }
 
-    private fun decodeStoredSnapshot(encoded: String?): LibrarySnapshot {
+    private fun decodeStoredSnapshot(encoded: String?): LibrarySnapshot =
+        decodeStoredSnapshot(encoded) {}
+
+    private fun decodeStoredSnapshot(
+        encoded: String?,
+        onFailureStage: (LibraryRecoveryStage) -> Unit,
+    ): LibrarySnapshot {
         if (encoded == null) return LibrarySnapshot()
-        val stored = LibraryStateCodec.decode(encoded)
-        val normalized = normalize(stored)
-        return LibraryStateCodec.requireNoDataLoss(stored, normalized)
+        val stored = try {
+            LibraryStateCodec.decode(encoded)
+        } catch (error: Exception) {
+            onFailureStage(
+                if (error is LibraryCollectionStateDecodeException) {
+                    LibraryRecoveryStage.VALIDATE_COLLECTION_STATE
+                } else {
+                    LibraryRecoveryStage.DECODE_LIBRARY_STATE
+                },
+            )
+            throw error
+        }
+        val normalized = try {
+            normalize(stored)
+        } catch (error: Exception) {
+            onFailureStage(LibraryRecoveryStage.VALIDATE_LOCAL_TRACKS)
+            throw error
+        }
+        val failedValidationStage = when {
+            stored.tracks != normalized.tracks -> LibraryRecoveryStage.VALIDATE_LOCAL_TRACKS
+            stored.playlists != normalized.playlists ||
+                stored.favoriteTrackIds != normalized.favoriteTrackIds ->
+                LibraryRecoveryStage.VALIDATE_COLLECTION_STATE
+            else -> LibraryRecoveryStage.RECONCILE_LIBRARY_STATE
+        }
+        return try {
+            LibraryStateCodec.requireNoDataLoss(stored, normalized)
+        } catch (error: Exception) {
+            onFailureStage(failedValidationStage)
+            throw error
+        }
     }
 
     private fun cleanupAbandonedImportArtifacts(snapshot: LibrarySnapshot): Boolean {
@@ -585,6 +624,7 @@ class LocalLibraryRepository internal constructor(
         val referencedPaths = runCatching {
             snapshot.tracks
                 .flatMap { track -> listOfNotNull(track.filePath, track.artworkPath) }
+                .plus(snapshot.playlists.mapNotNull { playlist -> playlist.artworkPath })
                 .mapTo(hashSetOf()) { path -> File(path).canonicalPath }
         }.getOrNull() ?: return false
         val children = root.listFiles() ?: return false
@@ -627,6 +667,7 @@ class LocalLibraryRepository internal constructor(
     private fun isAbandonedImportArtifactName(fileName: String): Boolean {
         if (fileName.endsWith(".part")) return isCanonicalImportId(fileName.removeSuffix(".part"))
         if (fileName.endsWith(".img")) {
+            if (PlaylistArtworkFileName.playlistIdFromGeneratedFileName(fileName) != null) return true
             val stem = fileName.removeSuffix(".img")
             val trackId = stem.substringBefore("-cover-")
             return TrackArtworkFileName.isGeneratedCoverFileName(fileName) ||
@@ -650,9 +691,22 @@ class LocalLibraryRepository internal constructor(
             .distinctBy(Playlist::id)
             .distinctBy { it.name.trim().lowercase(Locale.ROOT) }
             .map { playlist ->
+                val artworkPath = playlist.artworkPath?.let { rawPath ->
+                    val artworkFile = File(rawPath)
+                    if (PlaylistArtworkFileName.isGeneratedFileName(playlist.id, artworkFile.name) &&
+                        !Files.isSymbolicLink(artworkFile.toPath()) &&
+                        Files.isRegularFile(artworkFile.toPath(), LinkOption.NOFOLLOW_LINKS) &&
+                        isOwnedAudioFile(artworkFile)
+                    ) {
+                        artworkFile.canonicalPath
+                    } else {
+                        null
+                    }
+                }
                 playlist.copy(
                     name = playlist.name.trim().take(MAX_PLAYLIST_NAME_LENGTH),
                     trackIds = playlist.trackIds.filter { it in knownTrackIds }.distinct(),
+                    artworkPath = artworkPath,
                 )
             }
         val favorites = snapshot.favoriteTrackIds.filterTo(hashSetOf()) { it in knownTrackIds }
@@ -794,6 +848,7 @@ class LocalLibraryRepository internal constructor(
     }
 
     private fun deleteOwnedFiles(track: Track) {
+        var directoryEntriesChanged = false
         var cleanupFailure: Throwable? = null
         fun recordCleanupFailure(failure: Throwable) {
             val previous = cleanupFailure
@@ -806,27 +861,13 @@ class LocalLibraryRepository internal constructor(
                 recordCleanupFailure(failure)
             }
         }
-        val changedDirectories = linkedSetOf<File>()
-        val directorySyncFailures = linkedMapOf<File, Throwable>()
-        fun syncDirectoryAfterDelete(directory: File) {
-            try {
-                durability.syncDirectory(directory)
-                directorySyncFailures.remove(directory)
-            } catch (failure: Throwable) {
-                directorySyncFailures[directory] = failure
-            }
-        }
-        fun syncDeletedFileParent(file: File) {
-            val parent = file.parentFile ?: throw IOException("A private library file has no parent directory.")
-            changedDirectories += parent
-            syncDirectoryAfterDelete(parent)
-        }
 
         val audioFile = File(track.filePath)
         attemptCleanup {
             if (TrackFileName.isGeneratedFileName(track.id, audioFile.name) && isOwnedAudioFile(audioFile) && audioFile.isFile) {
                 if (audioFile.delete()) {
-                    syncDeletedFileParent(audioFile)
+                    directoryEntriesChanged = true
+                    cleanupEmptyRestoreGeneration(audioFile.parentFile)
                 } else if (audioFile.exists()) {
                     throw IOException("Could not remove an unreferenced private audio file.")
                 }
@@ -837,24 +878,34 @@ class LocalLibraryRepository internal constructor(
             attemptCleanup {
                 val removedArtwork = deleteOwnedArtworkFileEntry(track.id, artworkPath)
                 if (removedArtwork != null) {
-                    syncDeletedFileParent(removedArtwork)
+                    directoryEntriesChanged = true
+                    cleanupEmptyRestoreGeneration(removedArtwork.parentFile)
                 }
             }
         }
-        changedDirectories.forEach { directory ->
-            if (directory !in directorySyncFailures) {
-                attemptCleanup { cleanupEmptyRestoreGeneration(directory) }
-            }
-        }
-        directorySyncFailures.values.forEach(::recordCleanupFailure)
+        if (directoryEntriesChanged) attemptCleanup { durability.syncDirectory(audioDirectory) }
         cleanupFailure?.let { throw it }
     }
 
     private fun deleteOwnedArtworkFile(trackId: String, path: String?) {
         val artworkFile = deleteOwnedArtworkFileEntry(trackId, path) ?: return
-        val parent = artworkFile.parentFile ?: throw IOException("A private artwork file has no parent directory.")
-        durability.syncDirectory(parent)
-        cleanupEmptyRestoreGeneration(parent)
+        cleanupEmptyRestoreGeneration(artworkFile.parentFile)
+        durability.syncDirectory(audioDirectory)
+    }
+
+    private fun deleteOwnedPlaylistArtworkFile(playlistId: String, path: String?) {
+        val artworkFile = path?.let(::File) ?: return
+        if (!PlaylistArtworkFileName.isGeneratedFileName(playlistId, artworkFile.name) ||
+            Files.isSymbolicLink(artworkFile.toPath()) ||
+            !Files.isRegularFile(artworkFile.toPath(), LinkOption.NOFOLLOW_LINKS) ||
+            !isOwnedAudioFile(artworkFile)
+        ) return
+        if (Files.deleteIfExists(artworkFile.toPath())) {
+            val parent = artworkFile.parentFile ?: throw IOException("A private playlist artwork file has no parent directory.")
+            durability.syncDirectory(parent)
+            cleanupEmptyRestoreGeneration(parent)
+            if (parent != audioDirectory) durability.syncDirectory(audioDirectory)
+        }
     }
 
     private fun deleteOwnedArtworkFileEntry(trackId: String, path: String?): File? {
@@ -870,89 +921,13 @@ class LocalLibraryRepository internal constructor(
     private fun cleanupEmptyRestoreGeneration(directory: File?) {
         if (directory == null) return
         val id = PrivateAudioPath.restoreGenerationId(directory.name) ?: return
-        if (!PrivateAudioPath.isDirectChild(audioDirectory, directory)) return
-        val expectedGenerationKey = PrivateAudioPath.directoryFileKeyNoFollow(directory) ?: return
-        val generationName = audioDirectory.toPath().fileSystem.getPath(directory.name)
-        val markerName = audioDirectory.toPath().fileSystem.getPath(PrivateAudioPath.restoreOwnerMarkerName())
-        val audioDirectoryHandle = PrivateAudioPath.openDirectoryNoFollow(audioDirectory)
-        audioDirectoryHandle.use { audioHandle ->
-            if (!PrivateAudioPath.isSameDirectory(audioDirectory, audioHandle)) return
-            val generationHandle = try {
-                audioHandle.newDirectoryStream(generationName, LinkOption.NOFOLLOW_LINKS)
-            } catch (missing: java.nio.file.NoSuchFileException) {
-                return
-            }
-            generationHandle.use { openedGeneration ->
-                if (!PrivateAudioPath.isOpenedDirectoryKey(expectedGenerationKey, openedGeneration) ||
-                    !PrivateAudioPath.isSameDirectory(directory, openedGeneration)
-                ) return
-                if (!PrivateAudioPath.hasExpectedDirectChildContentsNoFollow(openedGeneration, markerName, id)) return
-                val childNames = openedGeneration.map { it.fileName?.toString() ?: return }.toList()
-                if (childNames.size != 1 || childNames.single() != markerName.toString()) return
-
-                openedGeneration.deleteFile(markerName)
-                try {
-                    durability.syncDirectory(directory, openedGeneration)
-                } catch (syncFailure: Throwable) {
-                    try {
-                        restoreRestoreGenerationOwnerMarker(openedGeneration, directory, id)
-                        durability.syncDirectory(directory, openedGeneration)
-                    } catch (restoreFailure: Throwable) {
-                        if (restoreFailure !== syncFailure) syncFailure.addSuppressed(restoreFailure)
-                    }
-                    throw syncFailure
-                }
-                try {
-                    if (!PrivateAudioPath.isOpenedDirectoryKey(expectedGenerationKey, openedGeneration) ||
-                        !PrivateAudioPath.isSameDirectory(directory, openedGeneration) ||
-                        !PrivateAudioPath.isSameDirectory(audioDirectory, audioHandle) ||
-                        PrivateAudioPath.directoryFileKeyNoFollow(directory) != expectedGenerationKey
-                    ) throw IOException("The restore-generation directory changed before deletion.")
-                    audioHandle.deleteDirectory(generationName)
-                } catch (deleteFailure: Throwable) {
-                    try {
-                        restoreRestoreGenerationOwnerMarker(openedGeneration, directory, id)
-                        durability.syncDirectory(directory, openedGeneration)
-                    } catch (restoreFailure: Throwable) {
-                        if (restoreFailure !== deleteFailure) deleteFailure.addSuppressed(restoreFailure)
-                    }
-                    throw deleteFailure
-                }
-                durability.syncDirectory(audioDirectory, audioHandle)
-            }
-        }
-    }
-
-    private fun restoreRestoreGenerationOwnerMarker(
-        directoryHandle: SecureDirectoryStream<Path>,
-        directory: File,
-        id: String,
-    ) {
-        if (PrivateAudioPath.restoreGenerationId(directory.name) != id) {
-            throw SecurityException("The restore-generation directory changed during cleanup recovery.")
-        }
-        val markerName = directory.toPath().fileSystem.getPath(PrivateAudioPath.restoreOwnerMarkerName())
-        val marker = File(directory, PrivateAudioPath.restoreOwnerMarkerName())
-        val alreadyValid = PrivateAudioPath.hasExpectedDirectChildContentsNoFollow(directoryHandle, markerName, id)
-        val options = if (alreadyValid) {
-            setOf(StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)
-        } else {
-            setOf(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)
-        }
-        directoryHandle.newByteChannel(markerName, options).use { channel ->
-            if (!alreadyValid) {
-            val expectedBytes = id.toByteArray(Charsets.UTF_8)
-                val bytesToWrite = ByteBuffer.wrap(expectedBytes)
-                while (bytesToWrite.hasRemaining()) {
-                    if (channel.write(bytesToWrite) <= 0) throw IOException("Could not write the restore-generation owner marker.")
-                }
-            }
-            val fileChannel = channel as? FileChannel
-                ?: throw IOException("The secure filesystem did not provide a durable marker channel.")
-            durability.syncFile(marker, fileChannel)
-        }
-        if (!PrivateAudioPath.hasExpectedDirectChildContentsNoFollow(directoryHandle, markerName, id)) {
-            throw SecurityException("The restore-generation owner marker changed during cleanup recovery.")
+        if (!PrivateAudioPath.isOwnedRestoreDirectory(audioDirectory, directory, id)) return
+        val children = directory.listFiles()?.toList() ?: return
+        if (children.size != 1 || children.single().name != PrivateAudioPath.restoreOwnerMarkerName()) return
+        val marker = children.single()
+        if (marker.isFile && PrivateAudioPath.isDirectChild(directory, marker) && marker.readText(Charsets.UTF_8) == id) {
+            marker.delete()
+            if (PrivateAudioPath.isDirectChild(audioDirectory, directory)) directory.delete()
         }
     }
 

@@ -2,6 +2,7 @@ package com.neiro.aftertone.storage
 
 import com.neiro.aftertone.model.LibrarySnapshot
 import com.neiro.aftertone.model.LibraryStateCodec
+import com.neiro.aftertone.model.PlaylistArtworkFileName
 import com.neiro.aftertone.model.PrivateAudioPath
 import com.neiro.aftertone.model.TrackArtworkFileName
 import com.neiro.aftertone.model.TrackFileName
@@ -13,6 +14,8 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.io.RandomAccessFile
+import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.security.MessageDigest
 import java.util.Enumeration
 import java.util.concurrent.CancellationException
@@ -125,7 +128,28 @@ internal object LibraryBackupArchive {
                 artworkPath = artworkFile?.let { "artwork/${track.id}.img" },
             )
         }
-        val portableSnapshot = snapshot.copy(tracks = portableTracks)
+        val portablePlaylists = snapshot.playlists.map { playlist ->
+            checkCancelled()
+            val artworkFile = playlist.artworkPath?.let { path ->
+                File(path).also { file ->
+                    require(
+                        PlaylistArtworkFileName.isGeneratedFileName(playlist.id, file.name) &&
+                            isOwnedAudioFile(audioDirectory, file) &&
+                            Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS),
+                    ) { "A playlist's artwork is missing or outside the app's private storage." }
+                    require(file.length() in 1..limits.maxArtworkBytes) {
+                        "A playlist artwork file exceeds the backup size limit."
+                    }
+                }
+            }
+            val artworkEntry = artworkFile?.let { "playlist-artwork/${playlist.id}.img" }
+            artworkEntry?.let { entry ->
+                assets += LibraryBackupAsset(entry, artworkFile.length())
+                assetSources[entry] = artworkFile
+            }
+            playlist.copy(artworkPath = artworkEntry)
+        }
+        val portableSnapshot = snapshot.copy(tracks = portableTracks, playlists = portablePlaylists)
         val encodedState = LibraryStateCodec.encode(portableSnapshot)
         val manifest = LibraryBackupManifestCodec.encode(encodedState, assets, limits)
         require(assets.size + 1 <= limits.maxEntries) { "The backup contains too many files." }
@@ -177,12 +201,34 @@ internal object LibraryBackupArchive {
             throw SecurityException("The archive staging path is not a new private file.")
         }
         require(destination.createNewFile()) { "Could not create a private temporary archive." }
+        var copied = 0L
+        var nextSpaceCheck = 0L
         var complete = false
         try {
             FileOutputStream(destination).use { output ->
-                stageArchiveToStream(input, output, availableBytes, checkCancelled, onProgress, limits)
+                input.use { source ->
+                    val buffer = ByteArray(COPY_BUFFER_SIZE)
+                    while (true) {
+                        checkCancelled()
+                        val count = source.read(buffer)
+                        if (count < 0) break
+                        require(count > 0 && copied <= limits.maxCompressedBytes - count) {
+                            "The selected archive exceeds the compressed-size limit."
+                        }
+                        if (copied >= nextSpaceCheck) {
+                            if (availableBytes() < safeAdd(count.toLong(), limits.reservedSpaceBytes)) {
+                                throw IllegalStateException("There is not enough free space to stage this archive safely.")
+                            }
+                            nextSpaceCheck = copied + limits.spaceCheckIntervalBytes
+                        }
+                        output.write(buffer, 0, count)
+                        copied += count
+                        onProgress(BackupProgress(copied, null))
+                    }
+                }
                 output.fd.sync()
             }
+            require(copied > 0L) { "The selected archive is empty." }
             complete = true
             return destination
         } finally {
@@ -190,41 +236,6 @@ internal object LibraryBackupArchive {
                 destination.delete()
             }
         }
-    }
-
-    fun stageArchiveToStream(
-        input: InputStream,
-        output: OutputStream,
-        availableBytes: () -> Long,
-        checkCancelled: () -> Unit = {},
-        onProgress: (BackupProgress) -> Unit = {},
-        limits: LibraryBackupLimits = LibraryBackupLimits.DEFAULT,
-    ): Long {
-        var copied = 0L
-        var nextSpaceCheck = 0L
-        input.use { source ->
-            val buffer = ByteArray(COPY_BUFFER_SIZE)
-            while (true) {
-                checkCancelled()
-                val count = source.read(buffer)
-                if (count < 0) break
-                require(count > 0 && copied <= limits.maxCompressedBytes - count) {
-                    "The selected archive exceeds the compressed-size limit."
-                }
-                if (copied >= nextSpaceCheck) {
-                    if (availableBytes() < safeAdd(count.toLong(), limits.reservedSpaceBytes)) {
-                        throw IllegalStateException("There is not enough free space to stage this archive safely.")
-                    }
-                    nextSpaceCheck = copied + limits.spaceCheckIntervalBytes
-                }
-                output.write(buffer, 0, count)
-                copied += count
-                onProgress(BackupProgress(copied, null))
-            }
-        }
-        output.flush()
-        require(copied > 0L) { "The selected archive is empty." }
-        return copied
     }
 
     fun stageAndInspectArchive(
@@ -290,7 +301,7 @@ internal object LibraryBackupArchive {
                 RandomAccessFile(archiveFile, "r").use { compressedArchive ->
                     manifest.assets.forEach { asset ->
                         checkCancelled()
-                        val baseName = asset.entryName.substringAfter('/')
+                        val baseName = stagingFileName(asset.entryName)
                         val destination = File(stagingDirectory, baseName)
                         require(PrivateAudioPath.isDirectChild(stagingDirectory, destination)) {
                             "The restore target is outside its private staging directory."
@@ -1210,8 +1221,17 @@ internal object LibraryBackupArchive {
     private fun isOwnedAudioFile(audioDirectory: File, file: File): Boolean =
         PrivateAudioPath.isDirectChild(audioDirectory, file) || PrivateAudioPath.isOwnedRestoreFile(audioDirectory, file)
 
+    private fun stagingFileName(entryName: String): String {
+        if (!entryName.startsWith("playlist-artwork/")) return entryName.substringAfter('/')
+        val playlistId = entryName.removePrefix("playlist-artwork/").removeSuffix(".img")
+        require(PlaylistArtworkFileName.isSafePlaylistId(playlistId) && entryName == "playlist-artwork/$playlistId.img") {
+            "The backup contains an unsafe playlist artwork path."
+        }
+        return ".playlist-artwork-$playlistId.img"
+    }
+
     private fun isAllowedZipAssetName(name: String): Boolean =
-        name.startsWith("audio/") || name.startsWith("artwork/")
+        name.startsWith("audio/") || name.startsWith("artwork/") || name.startsWith("playlist-artwork/")
 
     private fun summary(snapshot: LibrarySnapshot, payloadBytes: Long) = BackupSummary(
         trackCount = snapshot.tracks.size,

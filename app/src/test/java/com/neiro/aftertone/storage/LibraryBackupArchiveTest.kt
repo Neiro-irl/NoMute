@@ -62,6 +62,110 @@ class LibraryBackupArchiveTest {
     }
 
     @Test
+    fun inspectsAndExtractsLegacyVersionOneBackupZip() {
+        val root = Files.createTempDirectory("aftertone-legacy-backup-").toFile()
+        try {
+            val source = fixture(root)
+            val state = """
+version=1
+tracks.count=1
+track.0.id=track-1
+track.0.title=Legacy track
+track.0.artist=Artist
+track.0.album=Album
+track.0.duration=1000
+track.0.file=audio/track-1.mp3
+track.0.artwork=artwork/track-1.img
+playlists.count=1
+playlist.0.id=playlist-1
+playlist.0.name=Evening
+playlist.0.tracks.count=1
+playlist.0.track.0=track-1
+favorites.count=1
+favorite.0=track-1
+""".trimIndent()
+            val assets = listOf(
+                LibraryBackupAsset("audio/track-1.mp3", source.audioBytes.size.toLong()),
+                LibraryBackupAsset("artwork/track-1.img", source.artworkBytes.size.toLong()),
+            )
+            val archive = File(root, "legacy-v1.zip").apply {
+                writeBytes(
+                    rawZip(
+                        listOf(
+                            RawEntry(LibraryBackupArchive.MANIFEST_ENTRY, legacyVersionOneManifest(state, assets)),
+                            RawEntry("audio/track-1.mp3", source.audioBytes),
+                            RawEntry("artwork/track-1.img", source.artworkBytes),
+                        ),
+                    ),
+                )
+            }
+            val staging = File(root, "legacy-v1-staging").apply { mkdir() }
+
+            assertEquals(1, LibraryBackupArchive.inspect(archive).trackCount)
+            val prepared = LibraryBackupArchive.extract(archive, staging, availableBytes = { Long.MAX_VALUE })
+
+            assertEquals("Legacy track", prepared.snapshot.tracks.single().title)
+            assertEquals(listOf("track-1"), prepared.snapshot.playlists.single().trackIds)
+            assertEquals(setOf("track-1"), prepared.snapshot.favoriteTrackIds)
+            assertEquals("audio/track-1.mp3", prepared.snapshot.tracks.single().filePath)
+            assertEquals("artwork/track-1.img", prepared.snapshot.tracks.single().artworkPath)
+            assertTrue(File(staging, "track-1.mp3").readBytes().contentEquals(source.audioBytes))
+            assertTrue(File(staging, "track-1.img").readBytes().contentEquals(source.artworkBytes))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun exportAndExtractPreservePlaylistArtworkWithPortableAssetName() {
+        val root = Files.createTempDirectory("aftertone-playlist-artwork-backup-").toFile()
+        try {
+            val source = fixture(root)
+            val coverName = "playlist-1-playlist-artwork-00000000-0000-0000-0000-000000000004.img"
+            val coverBytes = byteArrayOf(31, 32, 33, 34)
+            val playlistArtwork = File(source.audioDirectory, coverName).apply { writeBytes(coverBytes) }
+            val encodedState = listOf(
+                "version=2",
+                "tracks.count=1",
+                "track.0.id=track-1",
+                "track.0.title=Тёплый вечер",
+                "track.0.artist=Исполнитель",
+                "track.0.album=Альбом",
+                "track.0.duration=61000",
+                "track.0.file=${File(source.audioDirectory, "track-1.mp3").canonicalPath}",
+                "track.0.artwork=${File(source.audioDirectory, "track-1.img").canonicalPath}",
+                "playlists.count=1",
+                "playlist.0.id=playlist-1",
+                "playlist.0.name=Вечер",
+                "playlist.0.artwork=${playlistArtwork.canonicalPath}",
+                "playlist.0.tracks.count=1",
+                "playlist.0.track.0=track-1",
+                "favorites.count=1",
+                "favorite.0=track-1",
+            ).joinToString("\n")
+            val snapshot = LibraryStateCodec.decode(encodedState)
+            val archive = File(root, "playlist-artwork.zip")
+
+            archive.outputStream().use { output ->
+                LibraryBackupArchive.export(snapshot, source.audioDirectory, output)
+            }
+            val entries = ZipFile(archive).use { zip -> Collections.list(zip.entries()).map { it.name } }
+            assertTrue("Collection art must be copied as a portable asset.", "playlist-artwork/playlist-1.img" in entries)
+            assertFalse("The private generated filename must not leak into backups.", "playlist-artwork/$coverName" in entries)
+
+            val staging = File(root, "playlist-artwork-staging").apply { mkdir() }
+            val restored = LibraryBackupArchive.extract(archive, staging, availableBytes = { Long.MAX_VALUE })
+            assertTrue(File(staging, ".playlist-artwork-playlist-1.img").readBytes().contentEquals(coverBytes))
+            assertTrue(
+                LibraryStateCodec.encode(restored.snapshot)
+                    .contains("playlist.0.artwork=playlist-artwork/playlist-1.img"),
+            )
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
     fun exportMapsUniquePrivateArtworkToLegacyPortableAssetName() {
         val root = Files.createTempDirectory("aftertone-backup-custom-cover-").toFile()
         try {
@@ -1220,6 +1324,23 @@ class LibraryBackupArchiveTest {
             audioEntry,
             RawEntry("artwork/track-1.img", source.artworkBytes),
         )
+    }
+
+    private fun legacyVersionOneManifest(state: String, assets: List<LibraryBackupAsset>): ByteArray {
+        val stateBytes = state.toByteArray(Charsets.UTF_8)
+        return ByteArrayOutputStream().also { bytes ->
+            DataOutputStream(bytes).use { output ->
+                output.write("AFTRBKUP".toByteArray(Charsets.US_ASCII))
+                output.writeInt(1)
+                output.writeInt(stateBytes.size)
+                output.write(stateBytes)
+                output.writeInt(assets.size)
+                assets.forEach { asset ->
+                    output.writeUTF(asset.entryName)
+                    output.writeLong(asset.sizeBytes)
+                }
+            }
+        }.toByteArray()
     }
 
     private fun patchCentralCompressedSize(bytes: ByteArray, target: String, sizeBytes: Int): ByteArray {

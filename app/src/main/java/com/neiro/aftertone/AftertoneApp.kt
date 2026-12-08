@@ -56,6 +56,7 @@ import com.neiro.aftertone.model.LibrarySnapshot
 import com.neiro.aftertone.model.Playlist
 import com.neiro.aftertone.model.Track
 import com.neiro.aftertone.playback.nextRepeatMode
+import com.neiro.aftertone.playback.fullLibraryPlaybackSelection
 import com.neiro.aftertone.playback.rememberMediaController
 import com.neiro.aftertone.playback.rememberPlaybackUiState
 import com.neiro.aftertone.storage.BackupProgress
@@ -76,6 +77,8 @@ import com.neiro.aftertone.ui.screens.CollectionsScreen
 import com.neiro.aftertone.ui.screens.HomeScreen
 import com.neiro.aftertone.ui.screens.LibraryScreen
 import com.neiro.aftertone.ui.screens.LicenseNoticeDialog
+import com.neiro.aftertone.ui.screens.LaunchScreen
+import com.neiro.aftertone.ui.screens.LaunchScreenGate
 import com.neiro.aftertone.ui.screens.NowPlayingScreen
 import com.neiro.aftertone.ui.screens.SearchScreen
 import com.neiro.aftertone.ui.screens.SettingsScreen
@@ -127,12 +130,21 @@ private const val FAVORITES_COLLECTION_ID = "__aftertone_favorites__"
 internal fun AftertoneApp(
     selectedPalette: AftertonePalette,
     onPaletteSelected: (AftertonePalette) -> Unit,
+    animationSpeed: Float,
+    onAnimationSpeedSelected: (Float) -> Unit,
     externalAudioRequest: ExternalAudioOpenRequest? = null,
     onExternalAudioRequestHandled: (String, Int) -> Unit = { _, _ -> },
     onExternalAudioRequestFailed: (String, Int, ExternalAudioOpenFailureKind, String) -> Unit = { _, _, _, _ -> },
     onExternalAudioRequestFailureChoice: (String, Int, ExternalAudioOpenFailureChoice) -> Unit = { _, _, _ -> },
 ) {
     val context = LocalContext.current
+    var hasContinuedFromLaunch by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(externalAudioRequest != null) {
+        hasContinuedFromLaunch = LaunchScreenGate.rememberDismissed(
+            hasContinuedFromLaunch,
+            externalAudioRequest != null,
+        )
+    }
     val artworkSavedMessage = stringResource(R.string.track_artwork_saved)
     val artworkSaveFailedMessage = stringResource(R.string.track_artwork_save_failed)
     val libraryActionUnavailableMessage = stringResource(R.string.library_action_unavailable)
@@ -200,11 +212,16 @@ internal fun AftertoneApp(
             libraryLoadError = true
         }
         pendingRestoreCleanupId = restoreActionGate.pendingCleanupTransactionId
-        if (pendingRestoreCleanupId != null && backupStatusMessage == null) {
-            backupStatusMessage = if (pendingRestoreCleanupId == RestoreActionGate.RECOVERY_PENDING_ID) {
-                "Не удалось завершить восстановление. Повтори очистку, чтобы снова управлять музыкой."
-            } else {
-                "Старые копии ещё сохранены после восстановления. Повтори очистку, чтобы снова управлять музыкой."
+        if (pendingRestoreCleanupId != null) {
+            libraryLoadError = true
+            if (backupStatusMessage == null) {
+                val status = if (pendingRestoreCleanupId == RestoreActionGate.RECOVERY_PENDING_ID) {
+                    "Не удалось завершить восстановление. Повтори очистку, чтобы снова управлять музыкой."
+                } else {
+                    "Старые копии ещё сохранены после восстановления. Повтори очистку, чтобы снова управлять музыкой."
+                }
+                backupStatusMessage = listOfNotNull(status, repository.latestRecoveryDiagnostic?.phoneSummary())
+                    .joinToString("\n")
             }
         }
         isLibraryLoaded = true
@@ -577,13 +594,17 @@ internal fun AftertoneApp(
             try {
                 if (transactionId == RestoreActionGate.RECOVERY_PENDING_ID) {
                     library = withContext(NonCancellable + Dispatchers.IO) { repository.load() }
-                    libraryLoadError = false
                     pendingRestoreCleanupId = restoreActionGate.pendingCleanupTransactionId
-                    backupStatusMessage = if (pendingRestoreCleanupId == null) {
+                    libraryLoadError = pendingRestoreCleanupId != null
+                    val status = if (pendingRestoreCleanupId == null) {
                         "Восстановление проверено. Теперь можно снова управлять музыкой."
                     } else {
                         "Очистка восстановления пока не завершена; управление музыкой остаётся заблокированным. Попробуй ещё раз позже."
                     }
+                    backupStatusMessage = listOfNotNull(
+                        status,
+                        pendingRestoreCleanupId?.let { repository.latestRecoveryDiagnostic?.phoneSummary() },
+                    ).joinToString("\n")
                 } else {
                     val (finalization, refreshedLibrary) = withContext(NonCancellable + Dispatchers.IO) {
                         var result = repository.finishRestoreOutcome(transactionId)
@@ -624,7 +645,11 @@ internal fun AftertoneApp(
                 }
             } catch (error: Exception) {
                 pendingRestoreCleanupId = restoreActionGate.pendingCleanupTransactionId
-                backupStatusMessage = backupFailureMessage(error, restoring = true)
+                libraryLoadError = pendingRestoreCleanupId != null
+                backupStatusMessage = listOfNotNull(
+                    backupFailureMessage(error, restoring = true),
+                    pendingRestoreCleanupId?.let { repository.latestRecoveryDiagnostic?.phoneSummary() },
+                ).joinToString("\n")
             }
         }
         cleanupJob.invokeOnCompletion {
@@ -725,6 +750,11 @@ internal fun AftertoneApp(
             restoreActionGate.runIfAllowed(dispatchPermit, ::enqueuePlayback)
         }
         return actionAllowed && startedPlayback
+    }
+
+    fun playLibraryTrack(selectedTrackId: String) {
+        val selection = fullLibraryPlaybackSelection(library.tracks, selectedTrackId) ?: return
+        playTracks(selection.tracks, selectedTrackId)
     }
 
     LaunchedEffect(
@@ -991,191 +1021,213 @@ internal fun AftertoneApp(
         if (showNowPlaying) showNowPlaying = false else openCollectionId = null
     }
 
-    Scaffold(
-        containerColor = AftertoneBackground,
-        contentWindowInsets = WindowInsets(0, 0, 0, 0),
-        snackbarHost = {
-            SnackbarHost(snackbarHostState) { data ->
-                Snackbar(containerColor = AftertoneSurfaceHigh, contentColor = AftertoneText) { Text(data.visuals.message) }
-            }
-        },
-        bottomBar = {
-            if (destination.page != Page.NOW_PLAYING && !libraryLoadError) {
-                AftertoneBottomBar(
-                    selectedTab = activeTab,
-                    collectionOpen = openCollectionId != null,
-                    currentTrack = currentTrack,
-                    isPlaying = playback.isPlaying,
-                    currentPositionMs = playback.currentPositionMs,
-                    durationMs = playback.durationMs.takeIf { it > 0 } ?: currentTrack?.durationMs ?: 0L,
-                    onTabSelected = { tab -> restoreActionGate.runIfAllowed { activeTab = tab; openCollectionId = null } },
-                    onOpenNowPlaying = { restoreActionGate.runIfAllowed { showNowPlaying = true } },
-                    onPlayPause = {
-                        restoreActionGate.runIfAllowed {
-                            if (controller?.isPlaying == true) controller.pause() else controller?.play()
-                        }
-                    },
-                )
-            }
-        },
-    ) { contentPadding ->
-        val safeContent = Modifier
-            .fillMaxSize()
-            .padding(contentPadding)
-            .statusBarsPadding()
-            .then(if (destination.page == Page.NOW_PLAYING) Modifier.navigationBarsPadding() else Modifier)
-        Box(modifier = safeContent) {
-            if (!isLibraryLoaded) {
-                CircularProgressIndicator(modifier = Modifier.align(Alignment.Center), color = MaterialTheme.colorScheme.primary)
-            } else if (libraryLoadError) {
-                Column(
-                    modifier = Modifier.align(Alignment.Center).padding(28.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Text("Не удалось открыть медиатеку", color = AftertoneText, style = MaterialTheme.typography.titleLarge)
-                    Text(
-                        if (pendingRestoreCleanupId != null) {
-                            "Восстановление ещё не подтверждено. Управление музыкой заблокировано, пока проверяется журнал. Повтори восстановление."
-                        } else {
-                            "Сохранённый список не изменён, а аудиофайлы не удалены. Изменения отключены, чтобы не потерять данные. Не удаляй Aftertone."
+    Box(modifier = Modifier.fillMaxSize()) {
+        Scaffold(
+            modifier = Modifier.fillMaxSize(),
+            containerColor = AftertoneBackground,
+            contentWindowInsets = WindowInsets(0, 0, 0, 0),
+            snackbarHost = {
+                SnackbarHost(snackbarHostState) { data ->
+                    Snackbar(containerColor = AftertoneSurfaceHigh, contentColor = AftertoneText) { Text(data.visuals.message) }
+                }
+            },
+            bottomBar = {
+                if (destination.page != Page.NOW_PLAYING && !libraryLoadError) {
+                    AftertoneBottomBar(
+                        selectedTab = activeTab,
+                        collectionOpen = openCollectionId != null,
+                        currentTrack = currentTrack,
+                        isPlaying = playback.isPlaying,
+                        currentPositionMs = playback.currentPositionMs,
+                        durationMs = playback.durationMs.takeIf { it > 0 } ?: currentTrack?.durationMs ?: 0L,
+                        onTabSelected = { tab -> restoreActionGate.runIfAllowed { activeTab = tab; openCollectionId = null } },
+                        onOpenNowPlaying = { restoreActionGate.runIfAllowed { showNowPlaying = true } },
+                        onPlayPause = {
+                            restoreActionGate.runIfAllowed {
+                                if (controller?.isPlaying == true) controller.pause() else controller?.play()
+                            }
                         },
-                        color = AftertoneMuted,
-                        style = MaterialTheme.typography.bodyMedium,
                     )
-                    if (pendingRestoreCleanupId != null) {
-                        Button(onClick = ::retryRestoreCleanup, enabled = !isBackupBusy) {
-                            Text(if (isBackupBusy) "Проверяю восстановление…" else "Повторить восстановление")
+                }
+            },
+        ) { contentPadding ->
+            val safeContent = Modifier
+                .fillMaxSize()
+                .padding(contentPadding)
+                .statusBarsPadding()
+                .then(if (destination.page == Page.NOW_PLAYING) Modifier.navigationBarsPadding() else Modifier)
+            Box(modifier = safeContent) {
+                if (!isLibraryLoaded) {
+                    CircularProgressIndicator(modifier = Modifier.align(Alignment.Center), color = MaterialTheme.colorScheme.primary)
+                } else if (libraryLoadError) {
+                    val recoveryErrorPresentation = LibraryRecoveryErrorPresentation.create(
+                        isBusy = isBackupBusy,
+                        statusMessage = backupStatusMessage,
+                    )
+                    Column(
+                        modifier = Modifier.align(Alignment.Center).padding(28.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Text("Не удалось открыть медиатеку", color = AftertoneText, style = MaterialTheme.typography.titleLarge)
+                        Text(
+                            if (pendingRestoreCleanupId != null) {
+                                "Восстановление ещё не подтверждено. Управление музыкой заблокировано, пока проверяется журнал. Повтори восстановление."
+                            } else {
+                                "Сохранённый список не изменён, а аудиофайлы не удалены. Изменения отключены, чтобы не потерять данные. Не удаляй NoMute."
+                            },
+                            color = AftertoneMuted,
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        if (pendingRestoreCleanupId != null) {
+                            Button(onClick = ::retryRestoreCleanup, enabled = recoveryErrorPresentation.actionEnabled) {
+                                Text(recoveryErrorPresentation.buttonLabel)
+                            }
+                            recoveryErrorPresentation.statusMessage?.let { message ->
+                                Text(message, color = AftertoneMuted, style = MaterialTheme.typography.bodySmall)
+                            }
                         }
                     }
-                }
-            } else {
-                AnimatedContent(
-                    targetState = destination,
-                    modifier = Modifier.fillMaxSize(),
-                    transitionSpec = {
-                        (fadeIn(tween(210)) + slideInHorizontally(tween(210)) { it / 24 }) togetherWith
-                            (fadeOut(tween(130)) + slideOutHorizontally(tween(150)) { -it / 36 })
-                    },
-                    label = "aftertone-screen-transition",
-                ) { screen ->
-                    when (screen.page) {
-                        Page.NOW_PLAYING -> NowPlayingScreen(
-                            track = currentTrack,
-                            isFavorite = currentTrack?.id in library.favoriteTrackIds,
-                            isPlaying = playback.isPlaying,
-                            currentPositionMs = playback.currentPositionMs,
-                            durationMs = playback.durationMs,
-                            queueSize = playback.queueSize,
-                            shuffleModeEnabled = playback.shuffleModeEnabled,
-                            repeatMode = playback.repeatMode,
-                            onBack = { showNowPlaying = false },
-                            onToggleFavorite = { currentTrack?.let { toggleFavorite(it.id) } },
-                            onTogglePlayPause = {
-                                restoreActionGate.runIfAllowed {
-                                    if (controller?.isPlaying == true) controller.pause() else controller?.play()
-                                }
-                            },
-                            onToggleShuffle = {
-                                restoreActionGate.runIfAllowed { controller?.let { it.shuffleModeEnabled = !it.shuffleModeEnabled } }
-                            },
-                            onToggleRepeat = {
-                                restoreActionGate.runIfAllowed { controller?.let { it.repeatMode = nextRepeatMode(it.repeatMode) } }
-                            },
-                            onPrevious = {
-                                restoreActionGate.runIfAllowed {
-                                    if (controller?.hasPreviousMediaItem() == true) controller.seekToPreviousMediaItem()
-                                }
-                            },
-                            onNext = {
-                                restoreActionGate.runIfAllowed {
-                                    if (controller?.hasNextMediaItem() == true) controller.seekToNextMediaItem()
-                                }
-                            },
-                            onSeek = { position -> restoreActionGate.runIfAllowed { controller?.seekTo(position) } },
-                        )
-                        Page.COLLECTION -> CollectionDetailScreen(
-                            library = library,
-                            playlist = currentPlaylist,
-                            favorites = screen.collectionId == FAVORITES_COLLECTION_ID,
-                            onBack = { openCollectionId = null },
-                            onPlayTracks = ::playTracks,
-                            onToggleFavorite = ::toggleFavorite,
-                            onAddToCollection = ::addToCollection,
-                            onRemoveFromDevice = ::requestRemove,
-                            onChooseArtwork = ::launchChooseArtwork,
-                            onRemoveFromPlaylist = ::removeFromPlaylist,
-                        )
-                        Page.TAB -> when (screen.tab) {
-                            AppTab.HOME -> HomeScreen(
-                                library = library,
-                                isImporting = isImporting,
-                                onImport = ::launchImport,
-                                onOpenLibrary = { activeTab = AppTab.LIBRARY; openCollectionId = null },
-                                onOpenCollections = { activeTab = AppTab.COLLECTIONS; openCollectionId = null },
-                                onPlayTracks = ::playTracks,
-                                onToggleFavorite = ::toggleFavorite,
-                                onAddToCollection = ::addToCollection,
-                                onRemoveFromDevice = ::requestRemove,
-                                onChooseArtwork = ::launchChooseArtwork,
-                            )
-                            AppTab.LIBRARY -> LibraryScreen(
-                                library = library,
-                                isImporting = isImporting,
-                                onImport = ::launchImport,
-                                onPlayTracks = ::playTracks,
-                                onToggleFavorite = ::toggleFavorite,
-                                onAddToCollection = ::addToCollection,
-                                onRemoveFromDevice = ::requestRemove,
-                                onChooseArtwork = ::launchChooseArtwork,
-                            )
-                            AppTab.SEARCH -> SearchScreen(
-                                library = library,
-                                isImporting = isImporting,
-                                onImport = ::launchImport,
-                                onPlayTracks = ::playTracks,
-                                onToggleFavorite = ::toggleFavorite,
-                                onAddToCollection = ::addToCollection,
-                                onRemoveFromDevice = ::requestRemove,
-                                onChooseArtwork = ::launchChooseArtwork,
-                            )
-                            AppTab.COLLECTIONS -> CollectionsScreen(
-                                library = library,
-                                onOpenFavorites = { openCollectionId = FAVORITES_COLLECTION_ID },
-                                onOpenPlaylist = { playlist -> openCollectionId = playlist.id },
-                                onCreatePlaylist = {
-                                    if (!restoreActionGate.isBlocked) {
-                                        trackToAddToPlaylist = null
-                                        showCreatePlaylist = true
+                } else {
+                    AnimatedContent(
+                        targetState = destination,
+                        modifier = Modifier.fillMaxSize(),
+                        transitionSpec = {
+                            (fadeIn(tween(210)) + slideInHorizontally(tween(210)) { it / 24 }) togetherWith
+                                (fadeOut(tween(130)) + slideOutHorizontally(tween(150)) { -it / 36 })
+                        },
+                        label = "aftertone-screen-transition",
+                    ) { screen ->
+                        when (screen.page) {
+                            Page.NOW_PLAYING -> NowPlayingScreen(
+                                track = currentTrack,
+                                isFavorite = currentTrack?.id in library.favoriteTrackIds,
+                                isPlaying = playback.isPlaying,
+                                currentPositionMs = playback.currentPositionMs,
+                                durationMs = playback.durationMs,
+                                queueSize = playback.queueSize,
+                                shuffleModeEnabled = playback.shuffleModeEnabled,
+                                repeatMode = playback.repeatMode,
+                                onBack = { showNowPlaying = false },
+                                onToggleFavorite = { currentTrack?.let { toggleFavorite(it.id) } },
+                                onTogglePlayPause = {
+                                    restoreActionGate.runIfAllowed {
+                                        if (controller?.isPlaying == true) controller.pause() else controller?.play()
                                     }
                                 },
-                                onRequestDeletePlaylist = { if (!restoreActionGate.isBlocked) playlistToDelete = it },
+                                onToggleShuffle = {
+                                    restoreActionGate.runIfAllowed { controller?.let { it.shuffleModeEnabled = !it.shuffleModeEnabled } }
+                                },
+                                onToggleRepeat = {
+                                    restoreActionGate.runIfAllowed { controller?.let { it.repeatMode = nextRepeatMode(it.repeatMode) } }
+                                },
+                                onPrevious = {
+                                    restoreActionGate.runIfAllowed {
+                                        if (controller?.hasPreviousMediaItem() == true) controller.seekToPreviousMediaItem()
+                                    }
+                                },
+                                onNext = {
+                                    restoreActionGate.runIfAllowed {
+                                        if (controller?.hasNextMediaItem() == true) controller.seekToNextMediaItem()
+                                    }
+                                },
+                                onSeek = { position -> restoreActionGate.runIfAllowed { controller?.seekTo(position) } },
                             )
-                            AppTab.SETTINGS -> SettingsScreen(
-                                selectedPalette = selectedPalette,
-                                onPaletteSelected = onPaletteSelected,
-                                installedVersion = BuildConfig.VERSION_NAME,
-                                onCheckForUpdates = ::openReleasePage,
-                                onOpenLicense = { showLicenseDialog = true },
-                                isBackupBusy = isBackupBusy,
-                                isBackupCancelable = isBackupCancelable,
-                                backupProgressText = backupProgressText,
-                                backupStatusMessage = backupStatusMessage,
-                                restoreSummary = pendingRestoreBackup?.summary,
-                                isRestoreCleanupPending = pendingRestoreCleanupId != null,
-                                isTemporaryArchiveCleanupPending = preparedArchiveOwnerState.cleanupPending,
-                                onCreateBackup = { if (!isBackupBusy) createBackupLauncher.launch("Aftertone_backup.zip") },
-                                onSelectRestore = { if (!isBackupBusy) restoreBackupLauncher.launch(arrayOf("*/*")) },
-                                onCancelBackup = ::cancelBackupOperation,
-                                onConfirmRestore = ::confirmRestore,
-                                onDismissRestore = ::dismissRestoreConfirmation,
-                                onRetryRestoreCleanup = ::retryRestoreCleanup,
-                                onRetryTemporaryArchiveCleanup = ::retryPreparedArchiveCleanup,
+                            Page.COLLECTION -> CollectionDetailScreen(
+                                library = library,
+                                playlist = currentPlaylist,
+                                favorites = screen.collectionId == FAVORITES_COLLECTION_ID,
+                                onBack = { openCollectionId = null },
+                                onPlayTracks = ::playTracks,
+                                onToggleFavorite = ::toggleFavorite,
+                                onAddToCollection = ::addToCollection,
+                                onRemoveFromDevice = ::requestRemove,
+                                onChooseArtwork = ::launchChooseArtwork,
+                                onRemoveFromPlaylist = ::removeFromPlaylist,
                             )
+                            Page.TAB -> when (screen.tab) {
+                                AppTab.HOME -> HomeScreen(
+                                    library = library,
+                                    isImporting = isImporting,
+                                    onImport = ::launchImport,
+                                    onOpenLibrary = { activeTab = AppTab.LIBRARY; openCollectionId = null },
+                                    onOpenCollections = { activeTab = AppTab.COLLECTIONS; openCollectionId = null },
+                                    onPlayTrack = ::playLibraryTrack,
+                                    onToggleFavorite = ::toggleFavorite,
+                                    onAddToCollection = ::addToCollection,
+                                    onRemoveFromDevice = ::requestRemove,
+                                    onChooseArtwork = ::launchChooseArtwork,
+                                )
+                                AppTab.LIBRARY -> LibraryScreen(
+                                    library = library,
+                                    isImporting = isImporting,
+                                    onImport = ::launchImport,
+                                    onPlayTrack = ::playLibraryTrack,
+                                    onToggleFavorite = ::toggleFavorite,
+                                    onAddToCollection = ::addToCollection,
+                                    onRemoveFromDevice = ::requestRemove,
+                                    onChooseArtwork = ::launchChooseArtwork,
+                                )
+                                AppTab.SEARCH -> SearchScreen(
+                                    library = library,
+                                    isImporting = isImporting,
+                                    onImport = ::launchImport,
+                                    onPlayTrack = ::playLibraryTrack,
+                                    onToggleFavorite = ::toggleFavorite,
+                                    onAddToCollection = ::addToCollection,
+                                    onRemoveFromDevice = ::requestRemove,
+                                    onChooseArtwork = ::launchChooseArtwork,
+                                )
+                                AppTab.COLLECTIONS -> CollectionsScreen(
+                                    library = library,
+                                    onOpenFavorites = { openCollectionId = FAVORITES_COLLECTION_ID },
+                                    onOpenPlaylist = { playlist -> openCollectionId = playlist.id },
+                                    onCreatePlaylist = {
+                                        if (!restoreActionGate.isBlocked) {
+                                            trackToAddToPlaylist = null
+                                            showCreatePlaylist = true
+                                        }
+                                    },
+                                    onRequestDeletePlaylist = { if (!restoreActionGate.isBlocked) playlistToDelete = it },
+                                )
+                                AppTab.SETTINGS -> SettingsScreen(
+                                    selectedPalette = selectedPalette,
+                                    onPaletteSelected = onPaletteSelected,
+                                    animationSpeed = animationSpeed,
+                                    onAnimationSpeedSelected = onAnimationSpeedSelected,
+                                    installedVersion = BuildConfig.VERSION_NAME,
+                                    onCheckForUpdates = ::openReleasePage,
+                                    onOpenLicense = { showLicenseDialog = true },
+                                    isBackupBusy = isBackupBusy,
+                                    isBackupCancelable = isBackupCancelable,
+                                    backupProgressText = backupProgressText,
+                                    backupStatusMessage = backupStatusMessage,
+                                    restoreSummary = pendingRestoreBackup?.summary,
+                                    isRestoreCleanupPending = pendingRestoreCleanupId != null,
+                                    isTemporaryArchiveCleanupPending = preparedArchiveOwnerState.cleanupPending,
+                                    onCreateBackup = { if (!isBackupBusy) createBackupLauncher.launch("NoMute_backup.zip") },
+                                    onSelectRestore = { if (!isBackupBusy) restoreBackupLauncher.launch(arrayOf("*/*")) },
+                                    onCancelBackup = ::cancelBackupOperation,
+                                    onConfirmRestore = ::confirmRestore,
+                                    onDismissRestore = ::dismissRestoreConfirmation,
+                                    onRetryRestoreCleanup = ::retryRestoreCleanup,
+                                    onRetryTemporaryArchiveCleanup = ::retryPreparedArchiveCleanup,
+                                )
+                            }
                         }
                     }
                 }
             }
+        }
+    
+        if (LaunchScreenGate.shouldShowLaunchScreen(hasContinuedFromLaunch, externalAudioRequest != null)) {
+            LaunchScreen(
+                onContinue = {
+                    hasContinuedFromLaunch = true
+                    showNowPlaying = LaunchScreenGate.shouldOpenNowPlaying(currentTrack?.id)
+                },
+                animationSpeed = animationSpeed,
+            )
         }
     }
 

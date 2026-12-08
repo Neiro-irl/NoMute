@@ -49,7 +49,7 @@ fun LibraryScreen(
     library: LibrarySnapshot,
     isImporting: Boolean,
     onImport: () -> Unit,
-    onPlayTracks: (List<Track>, String) -> Unit,
+    onPlayTrack: (String) -> Unit,
     onToggleFavorite: (String) -> Unit,
     onAddToCollection: (String) -> Unit,
     onRemoveFromDevice: (Track) -> Unit,
@@ -110,7 +110,7 @@ fun LibraryScreen(
                     action = {
                         ActionPill(label = if (isImporting) "Импорт…" else "Выбрать аудио", icon = Icons.Filled.Add, onClick = onImport)
                     },
-                    note = "При удалении Aftertone приватная копия музыки удалится; оригинал останется.",
+                    note = "При удалении NoMute приватная копия музыки удалится; оригинал останется.",
                 )
             }
             else -> {
@@ -122,7 +122,7 @@ fun LibraryScreen(
                         TrackRow(
                             track = track,
                             isFavorite = track.id in library.favoriteTrackIds,
-                            onClick = { onPlayTracks(tracks, track.id) },
+                            onClick = { onPlayTrack(track.id) },
                             onToggleFavorite = { onToggleFavorite(track.id) },
                             onAddToCollection = { onAddToCollection(track.id) },
                             onRemoveFromDevice = { onRemoveFromDevice(track) },

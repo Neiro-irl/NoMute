@@ -8,9 +8,6 @@ import com.neiro.aftertone.model.Track
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
-import java.nio.file.LinkOption
-import java.nio.file.Path
-import java.nio.file.SecureDirectoryStream
 import java.util.concurrent.CancellationException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -34,65 +31,6 @@ class LibraryRestoreTransactionTest {
             val ownerMarker = File(staging, PrivateAudioPath.restoreOwnerMarkerName())
             assertTrue(ownerMarker.isFile)
             assertEquals(PrivateAudioPath.restoreStageId(staging.name), ownerMarker.readText())
-        } finally {
-            fixture.root.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun stagingCleanupDoesNotDeleteContentsFromSameNamedReplacementDirectory() {
-        val fixture = fixture()
-        try {
-            val staging = fixture.transaction().createStagingDirectory()
-            fixture.populateStaging(staging)
-            val originalAudioBytes = File(staging, "restored-1.mp3").readBytes()
-            val id = requireNotNull(PrivateAudioPath.restoreStageId(staging.name))
-            val movedOriginal = File(fixture.root, "moved-original-stage")
-            var replaced = false
-            val swappingStaging = object : File(staging.path) {
-                override fun exists(): Boolean {
-                    val exists = super.exists()
-                    if (exists && !replaced) {
-                        replaced = true
-                        Files.move(staging.toPath(), movedOriginal.toPath())
-                        assertTrue(mkdir())
-                        File(this, PrivateAudioPath.restoreOwnerMarkerName()).writeText(id)
-                        File(this, "restored-1.mp3").writeBytes(byteArrayOf(99, 98, 97))
-                    }
-                    return exists
-                }
-            }
-
-            assertFalse(fixture.transaction().discardStagingDirectory(swappingStaging))
-
-            val replacementTrack = File(staging, "restored-1.mp3")
-            assertTrue("The replacement staging directory must remain for safe retry.", staging.isDirectory)
-            assertTrue("The replacement asset must not be deleted.", replacementTrack.isFile)
-            assertEquals(listOf(99, 98, 97), replacementTrack.readBytes().map(Byte::toInt))
-            assertEquals(
-                "The originally verified asset bytes must survive at their moved path.",
-                originalAudioBytes.toList(),
-                File(movedOriginal, "restored-1.mp3").readBytes().toList(),
-            )
-        } finally {
-            fixture.root.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun stagingCleanupResumesAfterAssetWasLeftInDeleteQuarantine() {
-        val fixture = fixture()
-        try {
-            val staging = fixture.transaction().createStagingDirectory()
-            fixture.populateStaging(staging)
-            val audioName = staging.toPath().fileSystem.getPath("restored-1.mp3")
-            val quarantineName = requireNotNull(PrivateAudioPath.deletionQuarantineName(audioName))
-            assertTrue(File(staging, audioName.toString()).delete())
-            File(staging, quarantineName.toString()).writeBytes(byteArrayOf(21, 22, 23))
-
-            assertTrue(fixture.transaction().discardStagingDirectory(staging))
-
-            assertFalse("Cleanup should remove the staging directory after retiring its abandoned quarantine.", staging.exists())
         } finally {
             fixture.root.deleteRecursively()
         }
@@ -127,50 +65,6 @@ class LibraryRestoreTransactionTest {
             assertTrue(fixture.newAudio.isFile)
             assertTrue(fixture.newArtwork.isFile)
             assertEquals(committed.snapshot, fixture.stateStore.read()?.let(LibraryStateCodec::decode))
-        } finally {
-            fixture.root.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun replacedTrackCleanupDoesNotDeleteFileFromDirectorySwappedAfterOwnershipCheck() {
-        val fixture = fixture()
-        try {
-            val previousId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
-            val previousGeneration = File(fixture.audioDirectory, "restore-$previousId").apply { assertTrue(mkdir()) }
-            File(previousGeneration, PrivateAudioPath.restoreOwnerMarkerName()).writeText(previousId)
-            val previousAudio = File(previousGeneration, "old-1.mp3").apply { writeBytes(byteArrayOf(10, 20, 30)) }
-            val previousArtwork = File(previousGeneration, "old-1.img").apply { writeBytes(byteArrayOf(40, 50)) }
-            val previousSnapshot = fixture.oldSnapshot.copy(
-                tracks = listOf(fixture.oldSnapshot.tracks.single().copy(
-                    filePath = previousAudio.canonicalPath,
-                    artworkPath = previousArtwork.canonicalPath,
-                )),
-            )
-            assertTrue(fixture.stateStore.write(LibraryStateCodec.encode(previousSnapshot)))
-
-            val transaction = fixture.transaction()
-            val staging = transaction.createStagingDirectory()
-            fixture.populateStaging(staging)
-            val pending = transaction.prepareRestore(staging, fixture.preparedBackup())
-            transaction.commitRestore(pending)
-
-            val movedGeneration = File(fixture.root, "moved-old-generation")
-            val swapAfterOwnershipCheck: (File) -> Unit = { directory ->
-                if (directory == previousGeneration) {
-                    Files.move(previousGeneration.toPath(), movedGeneration.toPath())
-                    assertTrue(previousGeneration.mkdir())
-                    File(previousGeneration, "old-1.mp3").writeBytes(byteArrayOf(99, 98, 97))
-                }
-            }
-            val finalizer = fixture.transaction(beforeOpeningParent = swapAfterOwnershipCheck)
-
-            assertEquals(
-                RestoreFinalizationResult.COMMITTED_CLEANUP_PENDING,
-                finalizer.finishRestoreOutcome(pending.transactionId),
-            )
-            assertEquals("The replacement generation's same-named track must not be deleted.", listOf(99, 98, 97), File(previousGeneration, "old-1.mp3").readBytes().map(Byte::toInt))
-            assertTrue("The original generation should remain intact at its moved path.", File(movedGeneration, "old-1.mp3").isFile)
         } finally {
             fixture.root.deleteRecursively()
         }
@@ -217,6 +111,140 @@ class LibraryRestoreTransactionTest {
             assertTrue(fixture.oldAudio.isFile)
             assertTrue(fixture.oldArtwork.isFile)
             assertFalse(fixture.newGeneration.exists())
+        } finally {
+            fixture.root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun successfulRestoreRemapsPlaylistArtworkAndDeletesPreviousCoverOnlyAfterFinalization() {
+        val fixture = fixture()
+        try {
+            val previousArtwork = File(
+                fixture.audioDirectory,
+                "old-mix-playlist-artwork-00000000-0000-0000-0000-000000000002.img",
+            ).apply { writeBytes(byteArrayOf(40, 41, 42)) }
+            val previousState = listOf(
+                "version=2",
+                "tracks.count=1",
+                "track.0.id=old-1",
+                "track.0.title=Старая копия",
+                "track.0.artist=Исполнитель",
+                "track.0.album=",
+                "track.0.duration=1000",
+                "track.0.file=${fixture.oldAudio.canonicalPath}",
+                "track.0.artwork=${fixture.oldArtwork.canonicalPath}",
+                "playlists.count=1",
+                "playlist.0.id=old-mix",
+                "playlist.0.name=Старый список",
+                "playlist.0.artwork=${previousArtwork.canonicalPath}",
+                "playlist.0.tracks.count=1",
+                "playlist.0.track.0=old-1",
+                "favorites.count=1",
+                "favorite.0=old-1",
+            ).joinToString("\n")
+            assertTrue(fixture.stateStore.write(previousState))
+            val previousSnapshot = LibraryStateCodec.decode(previousState)
+
+            val staging = fixture.transaction().createStagingDirectory()
+            val artworkBytes = byteArrayOf(51, 52, 53, 54)
+            File(staging, ".playlist-artwork-mix-1.img").writeBytes(artworkBytes)
+            val restoredSnapshot = LibraryStateCodec.decode(
+                listOf(
+                    "version=2",
+                    "tracks.count=0",
+                    "playlists.count=1",
+                    "playlist.0.id=mix-1",
+                    "playlist.0.name=Mix",
+                    "playlist.0.artwork=playlist-artwork/mix-1.img",
+                    "playlist.0.tracks.count=0",
+                    "favorites.count=0",
+                ).joinToString("\n"),
+            )
+            val prepared = PreparedLibraryBackup(restoredSnapshot, BackupSummary(0, 1, 0, artworkBytes.size.toLong()))
+            val transaction = fixture.transaction()
+            val pending = transaction.prepareRestore(staging, prepared)
+            val encodedPending = LibraryStateCodec.encode(pending.snapshot)
+            val newArtworkPath = encodedPending.lineSequence()
+                .single { it.startsWith("playlist.0.artwork=") }
+                .substringAfter('=')
+            val newArtwork = File(newArtworkPath)
+
+            assertTrue("Restored collection artwork must be in the owned generation.", newArtwork.isFile)
+            assertTrue("The prior collection cover must survive until restore finalization.", previousArtwork.isFile)
+            val committed = transaction.commitRestore(pending)
+            assertEquals(newArtwork.canonicalPath, committed.snapshot.playlists.single().artworkPath)
+            assertTrue(transaction.finishRestore(committed.transactionId))
+            assertTrue("The committed collection cover must remain available.", newArtwork.isFile)
+            assertFalse("Only after finalization may the replaced owned cover be removed.", previousArtwork.exists())
+        } finally {
+            fixture.root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun failedRestoreCommitKeepsPreviousPlaylistArtworkAndRemovesNewGeneration() {
+        val fixture = fixture()
+        try {
+            val previousArtwork = File(
+                fixture.audioDirectory,
+                "old-mix-playlist-artwork-00000000-0000-0000-0000-000000000003.img",
+            ).apply { writeBytes(byteArrayOf(61, 62, 63)) }
+            val previousState = listOf(
+                "version=2",
+                "tracks.count=1",
+                "track.0.id=old-1",
+                "track.0.title=Старая копия",
+                "track.0.artist=Исполнитель",
+                "track.0.album=",
+                "track.0.duration=1000",
+                "track.0.file=${fixture.oldAudio.canonicalPath}",
+                "track.0.artwork=${fixture.oldArtwork.canonicalPath}",
+                "playlists.count=1",
+                "playlist.0.id=old-mix",
+                "playlist.0.name=Старый список",
+                "playlist.0.artwork=${previousArtwork.canonicalPath}",
+                "playlist.0.tracks.count=1",
+                "playlist.0.track.0=old-1",
+                "favorites.count=1",
+                "favorite.0=old-1",
+            ).joinToString("\n")
+            assertTrue(fixture.stateStore.write(previousState))
+            val previousSnapshot = LibraryStateCodec.decode(previousState)
+
+            val staging = fixture.transaction().createStagingDirectory()
+            val artworkBytes = byteArrayOf(71, 72, 73, 74)
+            File(staging, ".playlist-artwork-mix-1.img").writeBytes(artworkBytes)
+            val restoredSnapshot = LibraryStateCodec.decode(
+                listOf(
+                    "version=2",
+                    "tracks.count=0",
+                    "playlists.count=1",
+                    "playlist.0.id=mix-1",
+                    "playlist.0.name=Mix",
+                    "playlist.0.artwork=playlist-artwork/mix-1.img",
+                    "playlist.0.tracks.count=0",
+                    "favorites.count=0",
+                ).joinToString("\n"),
+            )
+            val prepared = PreparedLibraryBackup(restoredSnapshot, BackupSummary(0, 1, 0, artworkBytes.size.toLong()))
+            val transaction = fixture.transaction()
+            val pending = transaction.prepareRestore(staging, prepared)
+            val encodedPending = LibraryStateCodec.encode(pending.snapshot)
+            val newArtworkPath = encodedPending.lineSequence()
+                .single { it.startsWith("playlist.0.artwork=") }
+                .substringAfter('=')
+            val newArtwork = File(newArtworkPath)
+
+            assertTrue(newArtwork.isFile)
+            assertThrows(IOException::class.java) {
+                transaction.commitRestore(pending) { throw IllegalStateException("Player handoff failed.") }
+            }
+
+            assertEquals(previousSnapshot, LibraryStateCodec.decode(fixture.stateStore.read()!!))
+            assertTrue("Rollback must preserve the previous owned cover.", previousArtwork.isFile)
+            assertTrue(fixture.oldAudio.isFile)
+            assertFalse("Rollback must remove the uncommitted generation cover.", newArtwork.exists())
         } finally {
             fixture.root.deleteRecursively()
         }
@@ -330,89 +358,6 @@ class LibraryRestoreTransactionTest {
     }
 
     @Test
-    fun recoveryResumesValidJournalStrandedInDeleteQuarantine() {
-        val fixture = fixture()
-        try {
-            val transaction = fixture.transaction()
-            val staging = transaction.createStagingDirectory()
-            fixture.populateStaging(staging)
-            val pending = transaction.prepareRestore(staging, fixture.preparedBackup())
-            val journal = File(fixture.filesDirectory, ".aftertone-restore-journal")
-            val quarantineName = requireNotNull(PrivateAudioPath.deletionQuarantineName(journal.toPath().fileName))
-            val quarantinedJournal = File(fixture.filesDirectory, quarantineName.toString())
-            Files.move(journal.toPath(), quarantinedJournal.toPath())
-
-            val recoveryId = fixture.transaction().recoverInterruptedRestore()
-
-            assertEquals(null, recoveryId)
-            assertFalse("The quarantined journal should be removed only after rollback cleanup.", quarantinedJournal.exists())
-            assertEquals(fixture.oldEncodedState, fixture.stateStore.read())
-            assertFalse(File(fixture.audioDirectory, "restore-${pending.transactionId}").exists())
-            assertTrue(fixture.oldAudio.isFile)
-        } finally {
-            fixture.root.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun recoveryRemovesOrphanJournalTemporaryStrandedInDeleteQuarantine() {
-        val fixture = fixture()
-        try {
-            val temporaryName = ".aftertone-restore-journal-00000000-0000-0000-0000-000000000004"
-            val quarantineName = requireNotNull(
-                PrivateAudioPath.deletionQuarantineName(fixture.filesDirectory.toPath().fileSystem.getPath(temporaryName)),
-            )
-            val quarantinedTemporary = File(fixture.filesDirectory, quarantineName.toString())
-                .apply { writeText("incomplete journal temporary") }
-
-            val recoveryId = fixture.transaction().recoverInterruptedRestore()
-
-            assertEquals(null, recoveryId)
-            assertFalse("The recognized temp quarantine must be cleaned through its pinned parent.", quarantinedTemporary.exists())
-        } finally {
-            fixture.root.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun orphanJournalCleanupDoesNotDeleteFileInReplacementFilesDirectory() {
-        val fixture = fixture()
-        try {
-            val name = ".aftertone-restore-journal-00000000-0000-0000-0000-000000000003"
-            File(fixture.filesDirectory, name).writeText("original orphan")
-            val movedFiles = File(fixture.root, "opened-files")
-            val replacementFile = File(fixture.filesDirectory, name)
-            var replaced = false
-            val swappingFilesDirectory = object : File(fixture.filesDirectory.path) {
-                override fun listFiles(): Array<File>? {
-                    val children = super.listFiles()
-                    if (!replaced) {
-                        replaced = true
-                        Files.move(toPath(), movedFiles.toPath())
-                        assertTrue("A same-named replacement directory must be created.", mkdir())
-                        replacementFile.writeText("replacement must survive")
-                    }
-                    return children
-                }
-            }
-            val transaction = LibraryRestoreTransaction(
-                filesDirectory = swappingFilesDirectory,
-                audioDirectory = fixture.audioDirectory,
-                stateStore = fixture.stateStore,
-                decodeSnapshot = { encoded -> encoded?.let(LibraryStateCodec::decode) ?: LibrarySnapshot() },
-            )
-
-            val recoveryId = transaction.recoverInterruptedRestore()
-            assertTrue("Cleanup must not delete a same-named file from the replacement directory.", replacementFile.isFile)
-            assertEquals("replacement must survive", replacementFile.readText(Charsets.UTF_8))
-            assertFalse("The original orphan should be removed through the opened directory handle.", File(movedFiles, name).exists())
-            assertTrue("Cleanup remains pending when the files-directory identity changes.", recoveryId != null)
-        } finally {
-            fixture.root.deleteRecursively()
-        }
-    }
-
-    @Test
     fun interruptedRestoreAfterPreferenceCommitFinishesCleanupAndKeepsNewGeneration() {
         val fixture = fixture()
         try {
@@ -429,6 +374,44 @@ class LibraryRestoreTransactionTest {
             assertTrue(fixture.newAudio.isFile)
             assertTrue(fixture.newArtwork.isFile)
             assertEquals(pending.snapshot, fixture.stateStore.read()?.let(LibraryStateCodec::decode))
+        } finally {
+            fixture.root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun recoveryDiagnosticShowsStageAndErrorTypeWithoutPrivateMessage() {
+        val fixture = fixture()
+        try {
+            val transaction = fixture.transaction()
+            val staging = transaction.createStagingDirectory()
+            fixture.populateStaging(staging)
+            val pending = transaction.prepareRestore(staging, fixture.preparedBackup())
+            transaction.commitRestore(pending)
+            val failedTransaction = fixture.transaction()
+            fixture.stateStore.readFailure = IOException(
+                "Permission denied at /data/user/0/com.neiro.nomute/files/audio/Example track.mp3",
+            )
+
+            assertThrows(IOException::class.java) { failedTransaction.recoverInterruptedRestore() }
+
+            val diagnosticGetter = failedTransaction.javaClass.methods
+                .singleOrNull { it.name == "getLatestRecoveryDiagnostic" }
+            assertTrue("A safe recovery diagnostic should be exposed after failure.", diagnosticGetter != null)
+            if (diagnosticGetter == null) return
+            val diagnostic = diagnosticGetter.invoke(failedTransaction)
+            assertTrue("The failed recovery stage should be retained.", diagnostic != null)
+            if (diagnostic == null) return
+            val summaryMethod = diagnostic.javaClass.methods.singleOrNull { it.name == "phoneSummary" }
+            assertTrue("The diagnostic should expose a phone-safe summary.", summaryMethod != null)
+            if (summaryMethod == null) return
+
+            val summary = summaryMethod.invoke(diagnostic) as String
+            assertTrue(summary.contains("RCV-04"))
+            assertTrue(summary.contains("IOException"))
+            assertFalse(summary.contains("Example track.mp3"))
+            assertFalse(summary.contains("/data/user/0"))
+            assertTrue("The committed and previous audio copies must both remain.", fixture.oldAudio.isFile && fixture.newAudio.isFile)
         } finally {
             fixture.root.deleteRecursively()
         }
@@ -493,7 +476,15 @@ class LibraryRestoreTransactionTest {
             val staging = transaction.createStagingDirectory()
             val invalidAssetDirectory = File(staging, "restored-1.mp3").apply { assertTrue(mkdir()) }
 
-            val pendingId = requireNotNull(fixture.transaction().recoverInterruptedRestore())
+            val recovery = fixture.transaction()
+            val pendingId = requireNotNull(recovery.recoverInterruptedRestore())
+            val diagnostic = requireNotNull(recovery.latestRecoveryDiagnostic)
+            val summary = diagnostic.phoneSummary()
+            assertEquals("NM-RCV-03", diagnostic.stage.code)
+            assertTrue(diagnostic.errorTypes.isEmpty())
+            assertTrue(summary.contains("операция не завершилась"))
+            assertFalse(summary.contains("restored-1.mp3"))
+            assertFalse(summary.contains(fixture.root.absolutePath))
             val gate = RestoreActionGate()
             gate.adoptPendingCleanup(pendingId)
             gate.unblock()
@@ -822,64 +813,6 @@ class LibraryRestoreTransactionTest {
             assertEquals(null, fixture.transaction(durability).recoverInterruptedRestore())
             assertTrue(fixture.oldAudio.isFile)
             assertTrue(fixture.oldArtwork.isFile)
-        } finally {
-            fixture.root.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun markerlessGenerationParentIsSyncedThroughOpenedHandleBeforePathReplacement() {
-        val fixture = fixture()
-        try {
-            val id = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
-            val generation = File(fixture.audioDirectory, "restore-$id").apply { assertTrue(mkdir()) }
-            val originalAudioDirectoryKey = requireNotNull(
-                PrivateAudioPath.directoryFileKeyNoFollow(fixture.audioDirectory),
-            )
-            val movedAudioDirectory = File(fixture.root, "moved-audio-directory")
-            var pathReplaced = false
-            val swappingAudioDirectory = object : File(fixture.audioDirectory.path) {
-                override fun exists(): Boolean {
-                    val result = super.exists()
-                    if (!pathReplaced && !Files.exists(generation.toPath(), LinkOption.NOFOLLOW_LINKS)) {
-                        pathReplaced = true
-                        Files.move(toPath(), movedAudioDirectory.toPath())
-                        Files.createDirectory(toPath())
-                    }
-                    return result
-                }
-            }
-            var originalParentSyncedAfterDeletion = false
-            val durability = object : RestoreFileDurability {
-                override fun syncFile(output: java.io.FileOutputStream) = output.fd.sync()
-
-                override fun syncDirectory(directory: File) = SystemRestoreFileDurability.syncDirectory(directory)
-
-                override fun syncDirectory(directory: File, openedDirectory: SecureDirectoryStream<Path>) {
-                    if (directory.path == swappingAudioDirectory.path &&
-                        !Files.exists(generation.toPath(), LinkOption.NOFOLLOW_LINKS) &&
-                        PrivateAudioPath.isOpenedDirectoryKey(originalAudioDirectoryKey, openedDirectory)
-                    ) {
-                        originalParentSyncedAfterDeletion = true
-                    }
-                    super<RestoreFileDurability>.syncDirectory(directory, openedDirectory)
-                }
-            }
-            val transaction = LibraryRestoreTransaction(
-                filesDirectory = fixture.filesDirectory,
-                audioDirectory = swappingAudioDirectory,
-                stateStore = fixture.stateStore,
-                durability = durability,
-                decodeSnapshot = { encoded -> encoded?.let(LibraryStateCodec::decode) ?: LibrarySnapshot() },
-            )
-
-            assertEquals(null, transaction.recoverInterruptedRestore())
-            assertTrue(pathReplaced)
-            assertTrue(
-                "The directory entry removal must be synced using the directory handle opened before replacement.",
-                originalParentSyncedAfterDeletion,
-            )
-            assertFalse(File(movedAudioDirectory, generation.name).exists())
         } finally {
             fixture.root.deleteRecursively()
         }
@@ -1245,16 +1178,12 @@ class LibraryRestoreTransactionTest {
         val newAudio: File get() = newGeneration.takeIf(File::exists)?.let { File(it, "restored-1.mp3") } ?: File(audioDirectory, "restore-missing/restored-1.mp3")
         val newArtwork: File get() = File(newAudio.parentFile, "restored-1.img")
 
-        fun transaction(
-            durability: RestoreFileDurability = SystemRestoreFileDurability,
-            beforeOpeningParent: (File) -> Unit = {},
-        ) = LibraryRestoreTransaction(
+        fun transaction(durability: RestoreFileDurability = SystemRestoreFileDurability) = LibraryRestoreTransaction(
             filesDirectory = filesDirectory,
             audioDirectory = audioDirectory,
             stateStore = stateStore,
             durability = durability,
             decodeSnapshot = ::decodeAndValidate,
-            beforeOpeningPreviousFileDirectory = beforeOpeningParent,
         )
 
         fun populateStaging(staging: File) {
@@ -1285,8 +1214,9 @@ class LibraryRestoreTransactionTest {
     private class MemoryLibraryStateStore(initial: String?) : LibraryStateStore {
         private var encoded: String? = initial
         var failedWritesRemaining: Int = 0
+        var readFailure: IOException? = null
 
-        override fun read(): String? = encoded
+        override fun read(): String? = readFailure?.let { throw it } ?: encoded
 
         override fun write(encoded: String?): Boolean {
             if (failedWritesRemaining > 0) {

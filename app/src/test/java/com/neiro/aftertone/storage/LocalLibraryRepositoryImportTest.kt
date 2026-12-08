@@ -11,6 +11,9 @@ import com.neiro.aftertone.EXTERNAL_AUDIO_SUCCESS_NOTIFICATION_MESSAGE
 import com.neiro.aftertone.completeExternalAudioOpen
 import com.neiro.aftertone.enqueueExternalAudioSuccessNotification
 import com.neiro.aftertone.model.LibrarySnapshot
+import com.neiro.aftertone.model.LibraryStateCodec
+import com.neiro.aftertone.model.Playlist
+import com.neiro.aftertone.model.PlaylistArtworkFileName
 import com.neiro.aftertone.model.PrivateAudioPath
 import com.neiro.aftertone.model.Track
 import com.neiro.aftertone.model.TrackArtworkFileName
@@ -123,449 +126,6 @@ class LocalLibraryRepositoryImportTest {
     }
 
     @Test
-    fun removeTrackSyncsNestedRestoreDirectoriesBeforeRemovingOwnershipAndGeneration() {
-        val restoreId = "00000000-0000-0000-0000-000000000041"
-        val trackId = "00000000-0000-0000-0000-000000000042"
-        val coverId = "00000000-0000-0000-0000-000000000043"
-        val syncedDirectories = mutableListOf<File>()
-        val durability = object : AudioImportDurability {
-            override fun syncFile(file: File) = Unit
-
-            override fun syncDirectory(directory: File) {
-                syncedDirectories += directory
-            }
-        }
-        var generationDirectory: File? = null
-        val repositoryFixture = repositoryFixture(durability = durability) { audioDirectory ->
-            AudioTrackImporter { input, _, _ ->
-                input.close()
-                val generation = File(audioDirectory, "restore-$restoreId").apply { assertTrue(mkdir()) }
-                generationDirectory = generation
-                File(generation, PrivateAudioPath.restoreOwnerMarkerName()).writeText(restoreId)
-                val audio = File(generation, "$trackId.mp3").apply { writeBytes(mp3Fixture()) }
-                val artwork = File(generation, TrackArtworkFileName.forCustomCover(trackId, coverId))
-                    .apply { writeBytes(byteArrayOf(1, 2, 3)) }
-                Track(
-                    id = trackId,
-                    title = "Restored generation",
-                    artist = "Test artist",
-                    durationMs = 2_000L,
-                    filePath = audio.canonicalPath,
-                    artworkPath = artwork.canonicalPath,
-                )
-            }
-        }
-
-        try {
-            repositoryFixture.repository.import(TestUri(TEST_URI))
-            syncedDirectories.clear()
-
-            repositoryFixture.repository.removeTrack(trackId)
-
-            val generation = requireNotNull(generationDirectory)
-            assertEquals(
-                listOf(generation, generation, generation, repositoryFixture.audioDirectory),
-                syncedDirectories,
-            )
-            assertFalse(generation.exists())
-        } finally {
-            repositoryFixture.root.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun nestedRestoreDirectorySyncFailurePropagatesAndKeepsOwnershipMarker() {
-        val restoreId = "00000000-0000-0000-0000-000000000051"
-        val trackId = "00000000-0000-0000-0000-000000000052"
-        val generationDirectory = AtomicReference<File?>(null)
-        val durability = object : AudioImportDurability {
-            override fun syncFile(file: File) = Unit
-
-            override fun syncDirectory(directory: File) {
-                if (directory == generationDirectory.get()) throw IOException("Injected generation-directory sync failure.")
-            }
-        }
-        val repositoryFixture = repositoryFixture(durability = durability) { audioDirectory ->
-            AudioTrackImporter { input, _, _ ->
-                input.close()
-                val generation = File(audioDirectory, "restore-$restoreId").apply { assertTrue(mkdir()) }
-                generationDirectory.set(generation)
-                File(generation, PrivateAudioPath.restoreOwnerMarkerName()).writeText(restoreId)
-                val audio = File(generation, "$trackId.mp3").apply { writeBytes(mp3Fixture()) }
-                Track(
-                    id = trackId,
-                    title = "Restore cleanup failure",
-                    artist = "Test artist",
-                    durationMs = 2_000L,
-                    filePath = audio.canonicalPath,
-                )
-            }
-        }
-
-        try {
-            repositoryFixture.repository.import(TestUri(TEST_URI))
-            val generation = requireNotNull(generationDirectory.get())
-
-            val failure = assertThrows(IOException::class.java) {
-                repositoryFixture.repository.removeTrack(trackId)
-            }
-
-            assertEquals("Injected generation-directory sync failure.", failure.message)
-            assertTrue("A failed directory sync must not remove the ownership marker.", File(generation, PrivateAudioPath.restoreOwnerMarkerName()).isFile)
-            assertTrue("The generation remains available for safe recovery.", generation.isDirectory)
-        } finally {
-            repositoryFixture.root.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun markerDirectorySyncFailureRestoresTheOwnershipMarkerBeforePropagating() {
-        val restoreId = "00000000-0000-0000-0000-000000000061"
-        val trackId = "00000000-0000-0000-0000-000000000062"
-        val generationDirectory = AtomicReference<File?>(null)
-        val syncedFiles = mutableListOf<File>()
-        var generationDirectorySyncCalls = 0
-        val durability = object : AudioImportDurability {
-            override fun syncFile(file: File) {
-                syncedFiles += file
-            }
-
-            override fun syncDirectory(directory: File) {
-                if (directory == generationDirectory.get()) {
-                    generationDirectorySyncCalls++
-                    if (generationDirectorySyncCalls == 2) {
-                        throw IOException("Injected marker-directory sync failure.")
-                    }
-                    if (generationDirectorySyncCalls == 3) {
-                        throw IOException("Injected recovery directory sync failure.")
-                    }
-                }
-            }
-        }
-        val repositoryFixture = repositoryFixture(durability = durability) { audioDirectory ->
-            AudioTrackImporter { input, _, _ ->
-                input.close()
-                val generation = File(audioDirectory, "restore-$restoreId").apply { assertTrue(mkdir()) }
-                generationDirectory.set(generation)
-                File(generation, PrivateAudioPath.restoreOwnerMarkerName()).writeText(restoreId)
-                val audio = File(generation, "$trackId.mp3").apply { writeBytes(mp3Fixture()) }
-                Track(
-                    id = trackId,
-                    title = "Marker sync failure",
-                    artist = "Test artist",
-                    durationMs = 2_000L,
-                    filePath = audio.canonicalPath,
-                )
-            }
-        }
-
-        try {
-            repositoryFixture.repository.import(TestUri(TEST_URI))
-            generationDirectorySyncCalls = 0
-            val generation = requireNotNull(generationDirectory.get())
-
-            val failure = assertThrows(IOException::class.java) {
-                repositoryFixture.repository.removeTrack(trackId)
-            }
-
-            val marker = File(generation, PrivateAudioPath.restoreOwnerMarkerName())
-            assertEquals("Injected marker-directory sync failure.", failure.message)
-            assertEquals(3, generationDirectorySyncCalls)
-            assertEquals("Injected recovery directory sync failure.", failure.suppressed.single().message)
-            assertTrue("The marker must be restored after its directory fsync fails.", marker.isFile)
-            assertEquals(restoreId, marker.readText(Charsets.UTF_8))
-            assertEquals(listOf(marker), syncedFiles)
-            assertTrue(generation.isDirectory)
-        } finally {
-            repositoryFixture.root.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun failedMarkerDirectorySyncDoesNotFollowDanglingSymlinkDuringRecovery() {
-        val restoreId = "00000000-0000-0000-0000-000000000071"
-        val trackId = "00000000-0000-0000-0000-000000000072"
-        val generationDirectory = AtomicReference<File?>(null)
-        val externalTarget = AtomicReference<File?>(null)
-        var generationDirectorySyncCalls = 0
-        val durability = object : AudioImportDurability {
-            override fun syncFile(file: File) = Unit
-
-            override fun syncDirectory(directory: File) {
-                if (directory == generationDirectory.get()) {
-                    generationDirectorySyncCalls++
-                    if (generationDirectorySyncCalls == 2) {
-                        val marker = File(directory, PrivateAudioPath.restoreOwnerMarkerName())
-                        Files.createSymbolicLink(marker.toPath(), requireNotNull(externalTarget.get()).toPath())
-                        throw IOException("Injected marker-directory sync failure.")
-                    }
-                }
-            }
-        }
-        val repositoryFixture = repositoryFixture(durability = durability) { audioDirectory ->
-            AudioTrackImporter { input, _, _ ->
-                input.close()
-                val generation = File(audioDirectory, "restore-$restoreId").apply { assertTrue(mkdir()) }
-                generationDirectory.set(generation)
-                File(generation, PrivateAudioPath.restoreOwnerMarkerName()).writeText(restoreId)
-                val audio = File(generation, "$trackId.mp3").apply { writeBytes(mp3Fixture()) }
-                Track(
-                    id = trackId,
-                    title = "Marker symlink recovery",
-                    artist = "Test artist",
-                    durationMs = 2_000L,
-                    filePath = audio.canonicalPath,
-                )
-            }
-        }
-
-        try {
-            val target = File(repositoryFixture.root, "outside/marker-target.txt")
-            assertTrue(requireNotNull(target.parentFile).mkdir())
-            externalTarget.set(target)
-            repositoryFixture.repository.import(TestUri(TEST_URI))
-            generationDirectorySyncCalls = 0
-            val generation = requireNotNull(generationDirectory.get())
-
-            val failure = assertThrows(IOException::class.java) {
-                repositoryFixture.repository.removeTrack(trackId)
-            }
-
-            val marker = File(generation, PrivateAudioPath.restoreOwnerMarkerName())
-            assertEquals("Injected marker-directory sync failure.", failure.message)
-            assertTrue("The recovery symlink must not be followed or removed.", Files.isSymbolicLink(marker.toPath()))
-            assertFalse("Recovery must not create a dangling symlink target outside the generation.", target.exists())
-            assertTrue("A failed cleanup must retain the generation for safe recovery.", generation.isDirectory)
-        } finally {
-            repositoryFixture.root.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun markerRecoveryAfterDirectoryReplacementStaysBoundToOpenedGeneration() {
-        val restoreId = "00000000-0000-0000-0000-000000000091"
-        val trackId = "00000000-0000-0000-0000-000000000092"
-        val generationDirectory = AtomicReference<File?>(null)
-        val movedGenerationDirectory = AtomicReference<File?>(null)
-        val externalGenerationDirectory = AtomicReference<File?>(null)
-        var generationDirectorySyncCalls = 0
-        val durability = object : AudioImportDurability {
-            override fun syncFile(file: File) = Unit
-
-            override fun syncDirectory(directory: File) {
-                if (directory != generationDirectory.get()) return
-                generationDirectorySyncCalls++
-                if (generationDirectorySyncCalls == 2) {
-                    val generation = requireNotNull(generationDirectory.get())
-                    val moved = File(generation.parentFile, "moved-restore-generation")
-                    Files.move(generation.toPath(), moved.toPath())
-                    Files.createSymbolicLink(generation.toPath(), requireNotNull(externalGenerationDirectory.get()).toPath())
-                    movedGenerationDirectory.set(moved)
-                    throw IOException("Injected marker-directory sync failure.")
-                }
-            }
-        }
-        val repositoryFixture = repositoryFixture(durability = durability) { audioDirectory ->
-            AudioTrackImporter { input, _, _ ->
-                input.close()
-                val generation = File(audioDirectory, "restore-$restoreId").apply { assertTrue(mkdir()) }
-                generationDirectory.set(generation)
-                File(generation, PrivateAudioPath.restoreOwnerMarkerName()).writeText(restoreId)
-                val audio = File(generation, "$trackId.mp3").apply { writeBytes(mp3Fixture()) }
-                Track(trackId, "Directory replacement recovery", "Test artist", durationMs = 2_000L, filePath = audio.canonicalPath)
-            }
-        }
-
-        try {
-            val externalDirectory = File(repositoryFixture.root, "outside-generation").apply { assertTrue(mkdir()) }
-            externalGenerationDirectory.set(externalDirectory)
-            val externalMarker = File(externalDirectory, PrivateAudioPath.restoreOwnerMarkerName()).apply { writeText("outside-content") }
-            val imported = repositoryFixture.repository.import(TestUri(TEST_URI))
-            generationDirectorySyncCalls = 0
-
-            val failure = assertThrows(IOException::class.java) {
-                repositoryFixture.repository.removeTrack(imported.id)
-            }
-
-            val movedGeneration = requireNotNull(movedGenerationDirectory.get())
-            val restoredMarker = File(movedGeneration, PrivateAudioPath.restoreOwnerMarkerName())
-            val replacedGenerationPath = requireNotNull(generationDirectory.get())
-            assertEquals("Injected marker-directory sync failure.", failure.message)
-            assertTrue("Recovery must restore the marker through the already-open generation handle.", restoredMarker.isFile)
-            assertEquals(restoreId, restoredMarker.readText(Charsets.UTF_8))
-            assertTrue("The replaced generation path remains a symlink, not a cleanup target.", Files.isSymbolicLink(replacedGenerationPath.toPath()))
-            assertEquals("outside-content", externalMarker.readText(Charsets.UTF_8))
-            assertEquals(2, generationDirectorySyncCalls)
-        } finally {
-            repositoryFixture.root.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun cleanupDoesNotDeleteAnEmptyReplacementGenerationDirectoryDuringSync() {
-        val restoreId = "00000000-0000-0000-0000-000000000093"
-        val trackId = "00000000-0000-0000-0000-000000000094"
-        val generationDirectory = AtomicReference<File?>(null)
-        val movedGenerationDirectory = AtomicReference<File?>(null)
-        var generationDirectorySyncCalls = 0
-        val durability = object : AudioImportDurability {
-            override fun syncFile(file: File) = Unit
-
-            override fun syncDirectory(directory: File) {
-                if (directory != generationDirectory.get()) return
-                generationDirectorySyncCalls++
-                if (generationDirectorySyncCalls == 2) {
-                    val generation = requireNotNull(generationDirectory.get())
-                    val moved = File(generation.parentFile, "moved-replaced-generation")
-                    Files.move(generation.toPath(), moved.toPath())
-                    assertTrue("The attacker-controlled replacement should be created.", generation.mkdir())
-                    movedGenerationDirectory.set(moved)
-                }
-            }
-        }
-        val repositoryFixture = repositoryFixture(durability = durability) { audioDirectory ->
-            AudioTrackImporter { input, _, _ ->
-                input.close()
-                val generation = File(audioDirectory, "restore-$restoreId").apply { assertTrue(mkdir()) }
-                generationDirectory.set(generation)
-                File(generation, PrivateAudioPath.restoreOwnerMarkerName()).writeText(restoreId)
-                val audio = File(generation, "$trackId.mp3").apply { writeBytes(mp3Fixture()) }
-                Track(trackId, "Empty directory replacement", "Test artist", durationMs = 2_000L, filePath = audio.canonicalPath)
-            }
-        }
-
-        try {
-            val imported = repositoryFixture.repository.import(TestUri(TEST_URI))
-            generationDirectorySyncCalls = 0
-
-            assertThrows(IOException::class.java) {
-                repositoryFixture.repository.removeTrack(imported.id)
-            }
-
-            val movedGeneration = requireNotNull(movedGenerationDirectory.get())
-            val replacementDirectory = requireNotNull(generationDirectory.get())
-            val restoredMarker = File(movedGeneration, PrivateAudioPath.restoreOwnerMarkerName())
-            assertTrue("The unowned empty replacement directory must not be deleted.", replacementDirectory.isDirectory)
-            assertTrue("The replacement must remain empty and untouched.", replacementDirectory.listFiles()?.isEmpty() == true)
-            assertTrue("The validated generation must regain its marker through the pinned handle.", restoredMarker.isFile)
-            assertEquals(restoreId, restoredMarker.readText(Charsets.UTF_8))
-            assertEquals(2, generationDirectorySyncCalls)
-        } finally {
-            repositoryFixture.root.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun cleanupDoesNotDeleteReplacementGenerationCreatedAfterSyncIdentityCheck() {
-        val restoreId = "00000000-0000-0000-0000-000000000095"
-        val trackId = "00000000-0000-0000-0000-000000000096"
-        val generationDirectory = AtomicReference<File?>(null)
-        val movedGenerationDirectory = AtomicReference<File?>(null)
-        var generationHandleSyncCalls = 0
-        val durability = object : AudioImportDurability {
-            override fun syncFile(file: File) = Unit
-
-            override fun syncDirectory(directory: File) = Unit
-
-            override fun syncDirectory(
-                directory: File,
-                openedDirectory: java.nio.file.SecureDirectoryStream<java.nio.file.Path>,
-            ) {
-                super.syncDirectory(directory, openedDirectory)
-                if (directory != generationDirectory.get()) return
-                generationHandleSyncCalls++
-                if (generationHandleSyncCalls == 1) {
-                    val generation = requireNotNull(generationDirectory.get())
-                    val moved = File(generation.parentFile, "moved-post-sync-generation")
-                    Files.move(generation.toPath(), moved.toPath())
-                    assertTrue("The attacker-controlled replacement should be created.", generation.mkdir())
-                    movedGenerationDirectory.set(moved)
-                }
-            }
-        }
-        val repositoryFixture = repositoryFixture(durability = durability) { audioDirectory ->
-            AudioTrackImporter { input, _, _ ->
-                input.close()
-                val generation = File(audioDirectory, "restore-$restoreId").apply { assertTrue(mkdir()) }
-                generationDirectory.set(generation)
-                File(generation, PrivateAudioPath.restoreOwnerMarkerName()).writeText(restoreId)
-                val audio = File(generation, "$trackId.mp3").apply { writeBytes(mp3Fixture()) }
-                Track(trackId, "Post-sync directory replacement", "Test artist", durationMs = 2_000L, filePath = audio.canonicalPath)
-            }
-        }
-
-        try {
-            val imported = repositoryFixture.repository.import(TestUri(TEST_URI))
-            generationHandleSyncCalls = 0
-
-            assertThrows(IOException::class.java) {
-                repositoryFixture.repository.removeTrack(imported.id)
-            }
-
-            val movedGeneration = requireNotNull(movedGenerationDirectory.get())
-            val replacementDirectory = requireNotNull(generationDirectory.get())
-            val restoredMarker = File(movedGeneration, PrivateAudioPath.restoreOwnerMarkerName())
-            assertTrue("The replacement empty generation directory must remain.", replacementDirectory.isDirectory)
-            assertTrue("The replacement must remain empty and untouched.", replacementDirectory.listFiles()?.isEmpty() == true)
-            assertTrue("The validated generation must regain its marker through the pinned handle.", restoredMarker.isFile)
-            assertEquals(restoreId, restoredMarker.readText(Charsets.UTF_8))
-            assertEquals(1, generationHandleSyncCalls)
-        } finally {
-            repositoryFixture.root.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun audioDirectorySyncFailurePropagatesAfterRestoreGenerationRemoval() {
-        val restoreId = "00000000-0000-0000-0000-000000000081"
-        val trackId = "00000000-0000-0000-0000-000000000082"
-        val generationDirectory = AtomicReference<File?>(null)
-        val audioDirectory = AtomicReference<File?>(null)
-        var failAudioDirectorySync = false
-        val durability = object : AudioImportDurability {
-            override fun syncFile(file: File) = Unit
-
-            override fun syncDirectory(directory: File) {
-                if (failAudioDirectorySync && directory == audioDirectory.get()) {
-                    throw IOException("Injected final audio-directory sync failure.")
-                }
-            }
-        }
-        val repositoryFixture = repositoryFixture(durability = durability) { audioDir ->
-            audioDirectory.set(audioDir)
-            AudioTrackImporter { input, _, _ ->
-                input.close()
-                val generation = File(audioDir, "restore-$restoreId").apply { assertTrue(mkdir()) }
-                generationDirectory.set(generation)
-                File(generation, PrivateAudioPath.restoreOwnerMarkerName()).writeText(restoreId)
-                val audio = File(generation, "$trackId.mp3").apply { writeBytes(mp3Fixture()) }
-                Track(
-                    id = trackId,
-                    title = "Final audio-directory sync failure",
-                    artist = "Test artist",
-                    durationMs = 2_000L,
-                    filePath = audio.canonicalPath,
-                )
-            }
-        }
-
-        try {
-            repositoryFixture.repository.import(TestUri(TEST_URI))
-            failAudioDirectorySync = true
-
-            val failure = assertThrows(IOException::class.java) {
-                repositoryFixture.repository.removeTrack(trackId)
-            }
-
-            assertEquals("Injected final audio-directory sync failure.", failure.message)
-            assertFalse("A failed parent fsync is still reported after the generation is removed.", requireNotNull(generationDirectory.get()).exists())
-            assertTrue(repositoryFixture.repository.load().tracks.isEmpty())
-        } finally {
-            repositoryFixture.root.deleteRecursively()
-        }
-    }
-
-    @Test
     fun preservesOwnedUniqueCoverPathAcrossLibraryPersistenceAndReload() {
         val trackId = UUID.randomUUID().toString()
         val coverName = "$trackId-cover-123e4567-e89b-12d3-a456-426614174000.img"
@@ -593,6 +153,174 @@ class LocalLibraryRepositoryImportTest {
             assertEquals(File(repositoryFixture.audioDirectory, coverName).canonicalPath, imported.artworkPath)
             assertEquals(imported.artworkPath, reloaded.artworkPath)
             assertTrue(File(requireNotNull(reloaded.artworkPath)).readBytes().contentEquals(artworkBytes))
+        } finally {
+            repositoryFixture.root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun preservesOwnedPlaylistArtworkAcrossLibraryPersistenceAndReload() {
+        val trackId = UUID.randomUUID().toString()
+        val playlistId = "playlist-one"
+        val coverName = PlaylistArtworkFileName.forCustomCover(
+            playlistId,
+            "123e4567-e89b-12d3-a456-426614174000",
+        )
+        val artworkBytes = byteArrayOf(71, 72, 73, 74)
+        val repositoryFixture = repositoryFixture { _ ->
+            AudioTrackImporter { _, _, _ -> error("The importer must not run during library loading.") }
+        }
+        val audio = File(repositoryFixture.audioDirectory, "$trackId.mp3").apply {
+            parentFile?.mkdirs()
+            writeBytes(mp3Fixture())
+        }
+        val artwork = File(repositoryFixture.audioDirectory, coverName).apply { writeBytes(artworkBytes) }
+        val encoded = LibraryStateCodec.encode(
+            LibrarySnapshot(
+                tracks = listOf(Track(trackId, "Artwork owner", "Test artist", filePath = audio.canonicalPath)),
+                playlists = listOf(Playlist(playlistId, "Owned cover", artworkPath = artwork.canonicalPath)),
+            ),
+        )
+        repositoryFixture.preferences.value.edit().putString(LocalLibraryRepository.STATE_KEY, encoded).commit()
+
+        try {
+            val reloaded = repositoryFixture.newRepository().load()
+
+            assertEquals(artwork.canonicalPath, reloaded.playlists.single().artworkPath)
+            assertArrayEquals(artworkBytes, File(requireNotNull(reloaded.playlists.single().artworkPath)).readBytes())
+        } finally {
+            repositoryFixture.root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun foreignPlaylistArtworkPathFailsClosedWithoutChangingTheSavedStateOrFile() =
+        assertPlaylistArtworkValidationFailure(byteArrayOf(81, 82, 83)) { root, _, playlistId ->
+            val foreignDirectory = File(root, "foreign").apply { mkdirs() }
+            File(foreignDirectory, PlaylistArtworkFileName.forCustomCover(playlistId)).apply {
+                writeBytes(byteArrayOf(81, 82, 83))
+            }
+        }
+
+    @Test
+    fun malformedPlaylistArtworkFilenameFailsClosedWithoutChangingTheSavedStateOrFile() =
+        assertPlaylistArtworkValidationFailure(byteArrayOf(91, 92, 93)) { _, audioDirectory, _ ->
+            File(audioDirectory, "not-an-owned-playlist-cover.img").apply {
+                parentFile?.mkdirs()
+                writeBytes(byteArrayOf(91, 92, 93))
+            }
+        }
+
+    @Test
+    fun coldLoadPreservesReferencedPlaylistArtworkAndDeletesOnlyUnreferencedGeneratedCovers() {
+        val trackId = UUID.randomUUID().toString()
+        val playlistId = "playlist-one"
+        val referencedBytes = byteArrayOf(101, 102, 103)
+        val orphanBytes = byteArrayOf(111, 112, 113)
+        val repositoryFixture = repositoryFixture { _ ->
+            AudioTrackImporter { _, _, _ -> error("The importer must not run during library loading.") }
+        }
+        val audio = File(repositoryFixture.audioDirectory, "$trackId.mp3").apply {
+            parentFile?.mkdirs()
+            writeBytes(mp3Fixture())
+        }
+        val referencedArtwork = File(
+            repositoryFixture.audioDirectory,
+            PlaylistArtworkFileName.forCustomCover(playlistId, "123e4567-e89b-12d3-a456-426614174000"),
+        ).apply { writeBytes(referencedBytes) }
+        val orphanArtwork = File(
+            repositoryFixture.audioDirectory,
+            PlaylistArtworkFileName.forCustomCover("playlist-orphan", "223e4567-e89b-12d3-a456-426614174000"),
+        ).apply { writeBytes(orphanBytes) }
+        val encoded = LibraryStateCodec.encode(
+            LibrarySnapshot(
+                tracks = listOf(Track(trackId, "Keep audio", "Test artist", filePath = audio.canonicalPath)),
+                playlists = listOf(Playlist(playlistId, "Keep cover", artworkPath = referencedArtwork.canonicalPath)),
+            ),
+        )
+        repositoryFixture.preferences.value.edit().putString(LocalLibraryRepository.STATE_KEY, encoded).commit()
+
+        try {
+            val reloaded = repositoryFixture.newRepository().load()
+
+            assertEquals(referencedArtwork.canonicalPath, reloaded.playlists.single().artworkPath)
+            assertTrue(referencedArtwork.isFile)
+            assertArrayEquals(referencedBytes, referencedArtwork.readBytes())
+            assertFalse("Only an unreferenced generated playlist image may be swept.", orphanArtwork.exists())
+        } finally {
+            repositoryFixture.root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun removePlaylistDeletesItsOwnedArtworkOnlyAfterTheStateCommit() {
+        val trackId = UUID.randomUUID().toString()
+        val playlistId = "playlist-remove"
+        val repositoryFixture = repositoryFixture { _ ->
+            AudioTrackImporter { _, _, _ -> error("The importer must not run during library loading.") }
+        }
+        val audio = File(repositoryFixture.audioDirectory, "$trackId.mp3").apply {
+            parentFile?.mkdirs()
+            writeBytes(mp3Fixture())
+        }
+        val artwork = File(
+            repositoryFixture.audioDirectory,
+            PlaylistArtworkFileName.forCustomCover(playlistId, "323e4567-e89b-12d3-a456-426614174000"),
+        ).apply { writeBytes(byteArrayOf(121, 122, 123)) }
+        val encoded = LibraryStateCodec.encode(
+            LibrarySnapshot(
+                tracks = listOf(Track(trackId, "Track remains", "Test artist", filePath = audio.canonicalPath)),
+                playlists = listOf(Playlist(playlistId, "Remove me", artworkPath = artwork.canonicalPath)),
+            ),
+        )
+        repositoryFixture.preferences.value.edit().putString(LocalLibraryRepository.STATE_KEY, encoded).commit()
+
+        try {
+            val repository = repositoryFixture.newRepository()
+            repository.load()
+            val result = repository.removePlaylist(playlistId)
+
+            assertTrue(result.playlists.isEmpty())
+            assertTrue(result.tracks.single().id == trackId)
+            assertFalse("The cover is removed only after its playlist reference is committed away.", artwork.exists())
+        } finally {
+            repositoryFixture.root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun failedPlaylistRemovalKeepsItsArtworkAndOriginalSavedState() {
+        val trackId = UUID.randomUUID().toString()
+        val playlistId = "playlist-remove"
+        val repositoryFixture = repositoryFixture { _ ->
+            AudioTrackImporter { _, _, _ -> error("The importer must not run during library loading.") }
+        }
+        val audio = File(repositoryFixture.audioDirectory, "$trackId.mp3").apply {
+            parentFile?.mkdirs()
+            writeBytes(mp3Fixture())
+        }
+        val artwork = File(
+            repositoryFixture.audioDirectory,
+            PlaylistArtworkFileName.forCustomCover(playlistId, "423e4567-e89b-12d3-a456-426614174000"),
+        ).apply { writeBytes(byteArrayOf(41, 42, 43)) }
+        val encoded = LibraryStateCodec.encode(
+            LibrarySnapshot(
+                tracks = listOf(Track(trackId, "Track remains", "Test artist", filePath = audio.canonicalPath)),
+                playlists = listOf(Playlist(playlistId, "Keep me on failure", artworkPath = artwork.canonicalPath)),
+            ),
+        )
+        repositoryFixture.preferences.value.edit().putString(LocalLibraryRepository.STATE_KEY, encoded).commit()
+
+        try {
+            val repository = repositoryFixture.newRepository()
+            repository.load()
+            repositoryFixture.preferences.failNextCommitBeforeApplyingWrite()
+
+            assertThrows(IOException::class.java) { repository.removePlaylist(playlistId) }
+
+            assertEquals(encoded, repositoryFixture.preferences.value.getString(LocalLibraryRepository.STATE_KEY, null))
+            assertTrue(artwork.isFile)
+            assertArrayEquals(byteArrayOf(41, 42, 43), artwork.readBytes())
         } finally {
             repositoryFixture.root.deleteRecursively()
         }
@@ -634,68 +362,6 @@ class LocalLibraryRepositoryImportTest {
             assertTrue(newArtwork.readBytes().contentEquals(newArtworkBytes))
             assertFalse("The previous owned cover is removed only after the replacement commits.", oldArtwork.exists())
             assertEquals(stored.artworkPath, repositoryFixture.newRepository().load().tracks.single().artworkPath)
-        } finally {
-            repositoryFixture.root.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun setTrackArtworkSyncsTheNestedParentWhenReplacingARestoredCover() {
-        val restoreId = "00000000-0000-0000-0000-000000000071"
-        val trackId = "00000000-0000-0000-0000-000000000072"
-        val oldCoverId = "00000000-0000-0000-0000-000000000073"
-        val newCoverId = "00000000-0000-0000-0000-000000000074"
-        val syncedDirectories = mutableListOf<File>()
-        val durability = object : AudioImportDurability {
-            override fun syncFile(file: File) = Unit
-
-            override fun syncDirectory(directory: File) {
-                syncedDirectories += directory
-            }
-        }
-        var generationDirectory: File? = null
-        val repositoryFixture = repositoryFixture(
-            artworkImporterFactory = { audioDirectory ->
-                TrackArtworkImporter { requestedTrackId, input ->
-                    assertEquals(trackId, requestedTrackId)
-                    val bytes = input.use { it.readBytes() }
-                    File(audioDirectory, TrackArtworkFileName.forCustomCover(trackId, newCoverId))
-                        .apply { writeBytes(bytes) }
-                        .canonicalPath
-                }
-            },
-            durability = durability,
-        ) { audioDirectory ->
-            AudioTrackImporter { input, _, _ ->
-                input.close()
-                val generation = File(audioDirectory, "restore-$restoreId").apply { assertTrue(mkdir()) }
-                generationDirectory = generation
-                File(generation, PrivateAudioPath.restoreOwnerMarkerName()).writeText(restoreId)
-                val audio = File(generation, "$trackId.mp3").apply { writeBytes(mp3Fixture()) }
-                val oldArtwork = File(generation, TrackArtworkFileName.forCustomCover(trackId, oldCoverId))
-                    .apply { writeBytes(byteArrayOf(1, 2, 3)) }
-                Track(
-                    id = trackId,
-                    title = "Restored artwork replacement",
-                    artist = "Test artist",
-                    durationMs = 2_000L,
-                    filePath = audio.canonicalPath,
-                    artworkPath = oldArtwork.canonicalPath,
-                )
-            }
-        }
-
-        try {
-            val imported = repositoryFixture.repository.import(TestUri(TEST_URI))
-            val oldArtwork = File(requireNotNull(imported.artworkPath))
-            syncedDirectories.clear()
-
-            val updated = repositoryFixture.repository.setTrackArtwork(trackId, ByteArrayInputStream(byteArrayOf(4, 5, 6)))
-
-            val generation = requireNotNull(generationDirectory)
-            assertFalse(oldArtwork.exists())
-            assertTrue(File(requireNotNull(updated.tracks.single().artworkPath)).isFile)
-            assertEquals(listOf(generation), syncedDirectories)
         } finally {
             repositoryFixture.root.deleteRecursively()
         }
@@ -1658,6 +1324,229 @@ class LocalLibraryRepositoryImportTest {
         }
     }
 
+    @Test
+    fun invalidSerializedLibraryStateReportsDecodeStageWithoutExposingStoredPath() {
+        val repositoryFixture = repositoryFixture { _ ->
+            AudioTrackImporter { _, _, _ -> error("The importer must not run during library loading.") }
+        }
+        val privatePath = "/data/user/0/com.neiro.nomute/files/audio/Secret Track.mp3"
+        val encoded = "version=1\ntracks.count=not-a-count\nprivate.file=$privatePath\n"
+        repositoryFixture.preferences.value.edit()
+            .putString(LocalLibraryRepository.STATE_KEY, encoded)
+            .commit()
+        val repository = repositoryFixture.newRepository()
+
+        try {
+            assertThrows(IllegalArgumentException::class.java) { repository.load() }
+
+            val diagnostic = requireNotNull(repository.latestRecoveryDiagnostic)
+            val summary = diagnostic.phoneSummary()
+            assertEquals("NM-RCV-12", diagnostic.stage.code)
+            assertTrue(summary.contains("IllegalArgumentException"))
+            assertFalse(summary.contains(privatePath))
+            assertFalse(summary.contains("Secret Track.mp3"))
+            assertEquals(encoded, repositoryFixture.preferences.value.getString(LocalLibraryRepository.STATE_KEY, null))
+        } finally {
+            repositoryFixture.root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun savedStateDecodeFailuresUseFixedSubcodesAndPreserveGenericFallback() {
+        fun state(version: String = "1", tracksCount: String = "0", records: List<String> = emptyList()): String =
+            (listOf("version=$version", "tracks.count=$tracksCount") + records + listOf(
+                "playlists.count=0",
+                "favorites.count=0",
+                "private.marker=SENSITIVE-TEST-MARKER",
+            )).joinToString("\n", postfix = "\n")
+
+        fun track(
+            index: Int,
+            id: String,
+            duration: String = "100",
+            auxiliary: List<String> = emptyList(),
+            includeArtist: Boolean = true,
+        ): List<String> = buildList {
+            add("track.$index.id=$id")
+            add("track.$index.title=SENSITIVE-TEST-MARKER")
+            if (includeArtist) add("track.$index.artist=Artist")
+            add("track.$index.album=")
+            add("track.$index.duration=$duration")
+            add("track.$index.file=SYNTHETIC-PATH-MARKER")
+            auxiliary.forEach { add("track.$index.$it") }
+        }
+
+        val cases = listOf(
+            "NM-RCV-12G" to state(version = "future"),
+            "NM-RCV-12A" to state(records = listOf("malformed.property=\\u12")),
+            "NM-RCV-12" to "   ",
+            "NM-RCV-12B" to state(tracksCount = "1", records = track(0, "track-one", includeArtist = false)),
+            "NM-RCV-12C" to state(tracksCount = "20001"),
+            "NM-RCV-12D" to state(tracksCount = "2", records = track(0, "duplicate") + track(1, "duplicate")),
+            "NM-RCV-12E" to state(tracksCount = "1", records = track(0, "track-one", duration = "-1")),
+            "NM-RCV-12F" to state(
+                tracksCount = "1",
+                records = track(0, "track-one", auxiliary = listOf("externalRequestId=not-a-uuid")),
+            ),
+            "NM-RCV-12F" to state(
+                tracksCount = "1",
+                records = track(0, "track-one", auxiliary = listOf("externalHandoffClaimed=unclear")),
+            ),
+            "NM-RCV-12F" to state(
+                tracksCount = "1",
+                records = track(0, "track-one", auxiliary = listOf("externalHandoffDispatchStarted=unclear")),
+            ),
+            "NM-RCV-12F" to state(
+                tracksCount = "1",
+                records = track(0, "track-one", auxiliary = listOf("externalHandoffCompleted=unclear")),
+            ),
+        )
+
+        cases.forEach { (expectedCode, encoded) ->
+            val repositoryFixture = repositoryFixture { _ ->
+                AudioTrackImporter { _, _, _ -> error("The importer must not run during library loading.") }
+            }
+            repositoryFixture.preferences.value.edit()
+                .putString(LocalLibraryRepository.STATE_KEY, encoded)
+                .commit()
+            val repository = repositoryFixture.newRepository()
+
+            try {
+                assertThrows(IllegalArgumentException::class.java) { repository.load() }
+
+                val diagnostic = requireNotNull(repository.latestRecoveryDiagnostic)
+                val summary = diagnostic.phoneSummary()
+                assertEquals("NM-RCV-12", diagnostic.stage.code)
+                assertTrue(
+                    "Expected the exact $expectedCode subcode at the start of the fixed diagnostic summary.",
+                    summary.startsWith("Код для сообщения в чат: $expectedCode —"),
+                )
+                assertTrue(summary.contains("IllegalArgumentException"))
+                assertFalse(summary.contains("SENSITIVE-TEST-MARKER"))
+                assertFalse(summary.contains("SYNTHETIC-PATH-MARKER"))
+                assertEquals(encoded, repositoryFixture.preferences.value.getString(LocalLibraryRepository.STATE_KEY, null))
+            } finally {
+                repositoryFixture.root.deleteRecursively()
+            }
+        }
+    }
+
+    @Test
+    fun missingLocalAudioReferenceReportsTrackValidationStageWithoutExposingPath() {
+        val repositoryFixture = repositoryFixture { _ ->
+            AudioTrackImporter { _, _, _ -> error("The importer must not run during library loading.") }
+        }
+        val trackId = UUID.randomUUID().toString()
+        val privatePath = File(repositoryFixture.audioDirectory, "$trackId.mp3").absolutePath
+        val encoded = LibraryStateCodec.encode(
+            LibrarySnapshot(tracks = listOf(Track(trackId, "Secret title", "Artist", filePath = privatePath))),
+        )
+        repositoryFixture.preferences.value.edit()
+            .putString(LocalLibraryRepository.STATE_KEY, encoded)
+            .commit()
+        val repository = repositoryFixture.newRepository()
+
+        try {
+            assertThrows(IllegalArgumentException::class.java) { repository.load() }
+
+            val diagnostic = requireNotNull(repository.latestRecoveryDiagnostic)
+            val summary = diagnostic.phoneSummary()
+            assertEquals("NM-RCV-13", diagnostic.stage.code)
+            assertTrue(summary.contains("IllegalArgumentException"))
+            assertFalse(summary.contains(repositoryFixture.audioDirectory.absolutePath))
+            assertFalse(summary.contains("Secret title"))
+            assertEquals(encoded, repositoryFixture.preferences.value.getString(LocalLibraryRepository.STATE_KEY, null))
+        } finally {
+            repositoryFixture.root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun invalidCollectionNormalizationReportsCollectionValidationStage() {
+        val repositoryFixture = repositoryFixture { _ ->
+            AudioTrackImporter { _, _, _ -> error("The importer must not run during library loading.") }
+        }
+        val encoded = LibraryStateCodec.encode(
+            LibrarySnapshot(playlists = listOf(Playlist("invalid id", "Secret playlist", emptyList()))),
+        )
+        repositoryFixture.preferences.value.edit()
+            .putString(LocalLibraryRepository.STATE_KEY, encoded)
+            .commit()
+        val repository = repositoryFixture.newRepository()
+
+        try {
+            assertThrows(IllegalArgumentException::class.java) { repository.load() }
+
+            val diagnostic = requireNotNull(repository.latestRecoveryDiagnostic)
+            val summary = diagnostic.phoneSummary()
+            assertEquals("NM-RCV-14", diagnostic.stage.code)
+            assertTrue(summary.contains("IllegalArgumentException"))
+            assertFalse(summary.contains("Secret playlist"))
+            assertEquals(encoded, repositoryFixture.preferences.value.getString(LocalLibraryRepository.STATE_KEY, null))
+        } finally {
+            repositoryFixture.root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun missingPlaylistTrackReferenceReportsCollectionDecodeStageWithoutExposingStoredValues() {
+        val repositoryFixture = repositoryFixture { _ ->
+            AudioTrackImporter { _, _, _ -> error("The importer must not run during library loading.") }
+        }
+        val trackId = UUID.randomUUID().toString()
+        val missingTrackId = UUID.randomUUID().toString()
+        val privatePath = "/data/user/0/com.neiro.nomute/files/audio/Secret Track.mp3"
+        val validEncoded = LibraryStateCodec.encode(
+            LibrarySnapshot(
+                tracks = listOf(Track(trackId, "Secret title", "Artist", filePath = privatePath)),
+                playlists = listOf(Playlist("valid-id", "Secret playlist", listOf(trackId))),
+            ),
+        )
+        val validReference = "playlist.0.track.0=$trackId"
+        assertTrue(validEncoded.contains(validReference))
+        val encoded = validEncoded.replace(validReference, "playlist.0.track.0=$missingTrackId")
+        repositoryFixture.preferences.value.edit()
+            .putString(LocalLibraryRepository.STATE_KEY, encoded)
+            .commit()
+        val repository = repositoryFixture.newRepository()
+
+        try {
+            assertThrows(IllegalArgumentException::class.java) { repository.load() }
+
+            val diagnostic = requireNotNull(repository.latestRecoveryDiagnostic)
+            val summary = diagnostic.phoneSummary()
+            assertEquals("NM-RCV-14", diagnostic.stage.code)
+            assertTrue(summary.contains("LibraryCollectionStateDecodeException"))
+            assertFalse(summary.contains(privatePath))
+            assertFalse(summary.contains("Secret Track.mp3"))
+            assertFalse(summary.contains("Secret title"))
+            assertFalse(summary.contains("Secret playlist"))
+            assertEquals(encoded, repositoryFixture.preferences.value.getString(LocalLibraryRepository.STATE_KEY, null))
+        } finally {
+            repositoryFixture.root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun preferenceReadFailureKeepsTheExistingReadStage() {
+        val repositoryFixture = repositoryFixture { _ ->
+            AudioTrackImporter { _, _, _ -> error("The importer must not run during library loading.") }
+        }
+        val repository = repositoryFixture.newRepository()
+
+        try {
+            repository.addPlaylist("Stored playlist")
+            repositoryFixture.preferences.failReadsAfterNextWrite()
+            val reloadingRepository = repositoryFixture.newRepository()
+
+            assertThrows(IllegalStateException::class.java) { reloadingRepository.load() }
+
+            assertEquals("NM-RCV-04", requireNotNull(reloadingRepository.latestRecoveryDiagnostic).stage.code)
+        } finally {
+            repositoryFixture.root.deleteRecursively()
+        }
+    }
+
     private fun assertSecondTransactionWaitsForFirstCommit(
         repositoryFixture: RepositoryFixture,
         firstTransaction: () -> Unit,
@@ -1708,6 +1597,41 @@ class LocalLibraryRepositoryImportTest {
             assertThrows(IOException::class.java) {
                 repositoryFixture.repository.import(TestUri(TEST_URI))
             }
+        } finally {
+            repositoryFixture.root.deleteRecursively()
+        }
+    }
+
+    private fun assertPlaylistArtworkValidationFailure(
+        artworkBytes: ByteArray,
+        invalidArtworkFile: (root: File, audioDirectory: File, playlistId: String) -> File,
+    ) {
+        val trackId = UUID.randomUUID().toString()
+        val playlistId = "playlist-one"
+        val repositoryFixture = repositoryFixture { _ ->
+            AudioTrackImporter { _, _, _ -> error("The importer must not run during library loading.") }
+        }
+        val audio = File(repositoryFixture.audioDirectory, "$trackId.mp3").apply {
+            parentFile?.mkdirs()
+            writeBytes(mp3Fixture())
+        }
+        val invalidArtwork = invalidArtworkFile(repositoryFixture.root, repositoryFixture.audioDirectory, playlistId)
+        val encoded = LibraryStateCodec.encode(
+            LibrarySnapshot(
+                tracks = listOf(Track(trackId, "Retained audio", "Test artist", filePath = audio.canonicalPath)),
+                playlists = listOf(Playlist(playlistId, "Keep this playlist", artworkPath = invalidArtwork.canonicalPath)),
+            ),
+        )
+        repositoryFixture.preferences.value.edit().putString(LocalLibraryRepository.STATE_KEY, encoded).commit()
+        val repository = repositoryFixture.newRepository()
+
+        try {
+            assertThrows(IllegalArgumentException::class.java) { repository.load() }
+
+            assertEquals("NM-RCV-14", requireNotNull(repository.latestRecoveryDiagnostic).stage.code)
+            assertEquals(encoded, repositoryFixture.preferences.value.getString(LocalLibraryRepository.STATE_KEY, null))
+            assertTrue("The unrelated audio file must remain untouched.", audio.isFile)
+            assertArrayEquals(artworkBytes, invalidArtwork.readBytes())
         } finally {
             repositoryFixture.root.deleteRecursively()
         }

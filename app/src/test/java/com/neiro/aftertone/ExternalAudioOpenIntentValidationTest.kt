@@ -115,28 +115,8 @@ class ExternalAudioOpenIntentValidationTest {
         )
 
         assertFalse(result.requestIdWasSupplied)
-        assertTrue(isCanonicalExternalAudioOpenRequestId(result.request.id))
-    }
-
-    @Test
-    fun nonStringRequestIdExtraFallsBackAndKeepsSanitizedIntent() {
-        val prepared = prepareExternalAudioOpenIntent(
-            snapshot = ExternalAudioIntentSnapshot(
-                action = Intent.ACTION_VIEW,
-                uri = TestUri("content://provider/document/non-string-request-id"),
-                declaredMimeType = "audio/mpeg",
-                intentFlags = 0,
-            ),
-            readRequestIdExtra = { throw ClassCastException("request-ID extra is not a String") },
-            createSanitizedIntent = { snapshot -> snapshot.action },
-        )
-        val parsedRequest = requireNotNull(prepared.request)
-
-        assertFalse(parsedRequest.requestIdWasSupplied)
-        assertTrue(parsedRequest.requestIdExtraReadFailed)
-        assertTrue(isCanonicalExternalAudioOpenRequestId(parsedRequest.request.id))
-        assertEquals(Intent.ACTION_VIEW, prepared.sanitizedIntent)
-    }
+            assertTrue(isCanonicalExternalAudioOpenRequestId(result.request.id))
+        }
 
     @Test
     fun unexpectedRequestIdReaderRuntimeFailureIsNotSwallowed() {

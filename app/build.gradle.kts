@@ -15,11 +15,11 @@ android {
     compileSdk = 37
 
     defaultConfig {
-        applicationId = providers.gradleProperty("applicationId").orNull ?: "com.neiro.aftertone"
+        applicationId = providers.gradleProperty("applicationId").orNull ?: "com.neiro.nomute"
         minSdk = 26
         targetSdk = 37
-        versionCode = providers.gradleProperty("versionCode").orNull?.toIntOrNull() ?: 1
-        versionName = providers.gradleProperty("versionName").orNull ?: "1.0.17"
+        versionCode = providers.gradleProperty("versionCode").orNull?.toIntOrNull() ?: 57
+        versionName = providers.gradleProperty("versionName").orNull ?: "1.0.57"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

@@ -18,8 +18,8 @@ internal enum class AftertonePalette(
 ) {
     AFTERTONE(
         id = "aftertone",
-        title = "Aftertone",
-        description = "Тёмная тема с лаймовым акцентом.",
+        title = "Лаймовая ночь",
+        description = "Тёмная палитра с мягким лаймовым акцентом.",
         backgroundArgb = 0xFF050505L,
         surfaceArgb = 0xFF111111L,
         surfaceHighArgb = 0xFF1D1D1FL,
@@ -98,7 +98,7 @@ internal enum class AftertonePalette(
     );
 
     companion object {
-        val default: AftertonePalette = AFTERTONE
+        val default: AftertonePalette = BURGUNDY_MIST
 
         fun fromId(id: String?): AftertonePalette =
             entries.firstOrNull { it.id == id } ?: default

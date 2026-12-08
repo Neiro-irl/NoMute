@@ -218,4 +218,129 @@ class LibraryPersistenceTest {
             LibraryStateCodec.requireNoDataLoss(stored, LibrarySnapshot())
         }
     }
+
+    @Test
+    fun codecReadsHistoricalVersionTwoAndPreservesPlaylistArtwork() {
+        val artworkPath = "/private/audio/mix-1-playlist-artwork-00000000-0000-0000-0000-000000000001.img"
+        val encoded = listOf(
+            "version=2",
+            "tracks.count=1",
+            "track.0.id=track-1",
+            "track.0.title=Track",
+            "track.0.artist=Artist",
+            "track.0.album=Album",
+            "track.0.duration=1234",
+            "track.0.file=/private/audio/track-1.mp3",
+            "playlists.count=1",
+            "playlist.0.id=mix-1",
+            "playlist.0.name=Mix",
+            "playlist.0.artwork=$artworkPath",
+            "playlist.0.tracks.count=1",
+            "playlist.0.track.0=track-1",
+            "favorites.count=1",
+            "favorite.0=track-1",
+        ).joinToString("\n")
+
+        val decoded = LibraryStateCodec.decode(encoded)
+        val reencoded = LibraryStateCodec.encode(decoded)
+
+        assertTrue(reencoded.contains("version=2"))
+        assertTrue(reencoded.contains("playlist.0.artwork=$artworkPath"))
+        assertEquals(listOf("track-1"), decoded.playlists.single().trackIds)
+        assertEquals(setOf("track-1"), decoded.favoriteTrackIds)
+    }
+
+    @Test
+    fun codecRejectsUnknownFieldsInHistoricalVersionTwo() {
+        val encoded = listOf(
+            "version=2",
+            "tracks.count=0",
+            "playlists.count=0",
+            "favorites.count=0",
+            "future.collectionMetadata=must-not-be-dropped",
+        ).joinToString("\n")
+
+        val error = assertThrows(LibraryStateDecodeException::class.java) {
+            LibraryStateCodec.decode(encoded)
+        }
+
+        assertEquals(LibraryStateDecodeFailure.MALFORMED_FORMAT, error.failure)
+    }
+
+    @Test
+    fun codecRejectsDuplicateSerializedFieldsInsteadOfKeepingTheLastValue() {
+        val encoded = listOf(
+            "version=1",
+            "tracks.count=0",
+            "tracks.count=0",
+            "playlists.count=0",
+            "favorites.count=0",
+        ).joinToString("\n")
+
+        val error = assertThrows(LibraryStateDecodeException::class.java) {
+            LibraryStateCodec.decode(encoded)
+        }
+
+        assertEquals(LibraryStateDecodeFailure.MALFORMED_FORMAT, error.failure)
+    }
+
+    @Test
+    fun codecRejectsPlaylistArtworkFieldInVersionOne() {
+        val encoded = listOf(
+            "version=1",
+            "tracks.count=0",
+            "playlists.count=1",
+            "playlist.0.id=mix-1",
+            "playlist.0.name=Mix",
+            "playlist.0.artwork=/private/audio/mix-1-playlist-artwork-00000000-0000-0000-0000-000000000001.img",
+            "playlist.0.tracks.count=0",
+            "favorites.count=0",
+        ).joinToString("\n")
+
+        val error = assertThrows(LibraryStateDecodeException::class.java) {
+            LibraryStateCodec.decode(encoded)
+        }
+
+        assertEquals(LibraryStateDecodeFailure.MALFORMED_FORMAT, error.failure)
+    }
+
+    @Test
+    fun codecReadsVersionOneAndWritesCurrentVersionTwo() {
+        val encoded = listOf(
+            "version=1",
+            "tracks.count=1",
+            "track.0.id=track-1",
+            "track.0.title=Legacy track",
+            "track.0.artist=Legacy artist",
+            "track.0.album=Legacy album",
+            "track.0.duration=2345",
+            "track.0.file=/private/audio/track-1.mp3",
+            "playlists.count=1",
+            "playlist.0.id=mix-1",
+            "playlist.0.name=Legacy mix",
+            "playlist.0.tracks.count=1",
+            "playlist.0.track.0=track-1",
+            "favorites.count=1",
+            "favorite.0=track-1",
+        ).joinToString("\n")
+
+        val decoded = LibraryStateCodec.decode(encoded)
+        val reencoded = LibraryStateCodec.encode(decoded)
+
+        assertEquals("Legacy track", decoded.tracks.single().title)
+        assertEquals(listOf("track-1"), decoded.playlists.single().trackIds)
+        assertEquals(setOf("track-1"), decoded.favoriteTrackIds)
+        assertTrue(reencoded.contains("version=2"))
+    }
+
+    @Test
+    fun codecContinuesToRejectUnknownStateVersions() {
+        val encoded = "version=3\ntracks.count=0\nplaylists.count=0\nfavorites.count=0"
+
+        val error = assertThrows(LibraryStateDecodeException::class.java) {
+            LibraryStateCodec.decode(encoded)
+        }
+
+        assertEquals(LibraryStateDecodeFailure.UNSUPPORTED_VERSION, error.failure)
+    }
 }

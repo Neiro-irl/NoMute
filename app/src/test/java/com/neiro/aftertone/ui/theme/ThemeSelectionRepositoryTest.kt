@@ -16,13 +16,13 @@ class ThemeSelectionRepositoryTest {
     }
 
     @Test
-    fun missingOrUnknownThemeIdFallsBackToTheOriginalAftertonePalette() {
+    fun missingOrUnknownThemeIdFallsBackToTheApprovedDefaultPalette() {
         assertEquals(
-            AftertonePalette.AFTERTONE,
+            AftertonePalette.BURGUNDY_MIST,
             ThemeSelectionRepository(InMemoryThemePreferenceStorage()).load(),
         )
         assertEquals(
-            AftertonePalette.AFTERTONE,
+            AftertonePalette.BURGUNDY_MIST,
             ThemeSelectionRepository(InMemoryThemePreferenceStorage("removed-palette")).load(),
         )
     }

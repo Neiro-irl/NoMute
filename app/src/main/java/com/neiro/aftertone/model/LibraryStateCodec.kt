@@ -11,8 +11,26 @@ import java.util.Properties
 import java.util.UUID
 import java.util.concurrent.CancellationException
 
+internal class LibraryCollectionStateDecodeException(message: String) : IllegalArgumentException(message)
+
+internal enum class LibraryStateDecodeFailure(val diagnosticSuffix: String) {
+    MALFORMED_FORMAT("A"),
+    UNSUPPORTED_VERSION("G"),
+    REQUIRED_STRUCTURE("B"),
+    COUNT("C"),
+    DUPLICATE_TRACK_ID("D"),
+    DURATION("E"),
+    AUXILIARY_STATE("F"),
+}
+
+internal class LibraryStateDecodeException(
+    val failure: LibraryStateDecodeFailure,
+    message: String,
+) : IllegalArgumentException(message)
+
 object LibraryStateCodec {
-    private const val VERSION = "1"
+    private const val LEGACY_VERSION = "1"
+    private const val VERSION = "2"
     internal const val MAX_STATE_CHARS = 5 * 1024 * 1024
     internal const val MAX_STATE_UTF8_BYTES = 16 * 1024 * 1024
     private const val MAX_TRACKS = 20_000
@@ -57,6 +75,7 @@ object LibraryStateCodec {
                 val prefix = "playlist.$index."
                 setProperty(prefix + "id", playlist.id)
                 setProperty(prefix + "name", playlist.name)
+                playlist.artworkPath?.let { setProperty(prefix + "artwork", it) }
                 setProperty(prefix + "tracks.count", playlist.trackIds.size.toString())
                 playlist.trackIds.forEachIndexed { trackIndex, trackId ->
                     setProperty(prefix + "track.$trackIndex", trackId)
@@ -92,11 +111,22 @@ object LibraryStateCodec {
             throw error
         } catch (error: InterruptedException) {
             throw error
+        } catch (error: IllegalArgumentException) {
+            throw LibraryStateDecodeException(
+                LibraryStateDecodeFailure.MALFORMED_FORMAT,
+                "The saved local library format is malformed.",
+            )
         } catch (error: Exception) {
             throw IllegalArgumentException("The saved local library state is unreadable.", error)
         }
         checkCancelled()
-        require(properties.getProperty("version") == VERSION) { "The saved local library version is unsupported." }
+        val version = properties.getProperty("version")
+        if (version != LEGACY_VERSION && version != VERSION) {
+            throw LibraryStateDecodeException(
+                LibraryStateDecodeFailure.UNSUPPORTED_VERSION,
+                "The saved local library version is unsupported.",
+            )
+        }
 
         val trackCount = properties.readCount("tracks.count", MAX_TRACKS)
         val tracks = ArrayList<Track>(trackCount)
@@ -106,7 +136,12 @@ object LibraryStateCodec {
             val prefix = "track.$index."
             val id = properties.requiredValue(prefix + "id")
             val filePath = properties.requiredValue(prefix + "file")
-            require(knownTrackIds.add(id)) { "The saved local library contains duplicate track records." }
+            if (!knownTrackIds.add(id)) {
+                throw LibraryStateDecodeException(
+                    LibraryStateDecodeFailure.DUPLICATE_TRACK_ID,
+                    "The saved local library contains duplicate track records.",
+                )
+            }
             tracks += Track(
                 id = id,
                 title = properties.presentValue(prefix + "title"),
@@ -114,26 +149,41 @@ object LibraryStateCodec {
                 album = properties.presentValue(prefix + "album"),
                 durationMs = properties.requiredValue(prefix + "duration").toLongOrNull()
                     ?.takeIf { it >= 0 }
-                    ?: throw IllegalArgumentException("The saved local library contains an invalid duration."),
+                    ?: throw LibraryStateDecodeException(
+                        LibraryStateDecodeFailure.DURATION,
+                        "The saved local library contains an invalid duration.",
+                    ),
                 filePath = filePath,
                 artworkPath = properties.getProperty(prefix + "artwork")?.takeIf(String::isNotBlank),
                 externalImportRequestId = properties.getProperty(prefix + "externalRequestId")?.let { requestId ->
-                    require(isCanonicalUuid(requestId)) {
-                        "The saved local library contains an invalid external request ID."
+                    if (!isCanonicalUuid(requestId)) {
+                        throw LibraryStateDecodeException(
+                            LibraryStateDecodeFailure.AUXILIARY_STATE,
+                            "The saved local library contains an invalid external request ID.",
+                        )
                     }
                     requestId
                 },
                 externalImportHandoffClaimed = properties.getProperty(prefix + "externalHandoffClaimed")?.let { value ->
                     value.toBooleanStrictOrNull()
-                        ?: throw IllegalArgumentException("The saved local library contains an invalid handoff claim state.")
+                        ?: throw LibraryStateDecodeException(
+                            LibraryStateDecodeFailure.AUXILIARY_STATE,
+                            "The saved local library contains an invalid handoff claim state.",
+                        )
                 } ?: false,
                 externalImportHandoffDispatchStarted = properties.getProperty(prefix + "externalHandoffDispatchStarted")?.let { value ->
                     value.toBooleanStrictOrNull()
-                        ?: throw IllegalArgumentException("The saved local library contains an invalid handoff dispatch state.")
+                        ?: throw LibraryStateDecodeException(
+                            LibraryStateDecodeFailure.AUXILIARY_STATE,
+                            "The saved local library contains an invalid handoff dispatch state.",
+                        )
                 },
                 externalImportHandoffCompleted = properties.getProperty(prefix + "externalHandoffCompleted")?.let { value ->
                     value.toBooleanStrictOrNull()
-                        ?: throw IllegalArgumentException("The saved local library contains an invalid handoff state.")
+                        ?: throw LibraryStateDecodeException(
+                            LibraryStateDecodeFailure.AUXILIARY_STATE,
+                            "The saved local library contains an invalid handoff state.",
+                        )
                 } ?: false,
             )
         }
@@ -145,7 +195,7 @@ object LibraryStateCodec {
             checkCancelled()
             val prefix = "playlist.$index."
             val id = properties.requiredValue(prefix + "id")
-            require(playlistIds.add(id)) { "The saved local library contains duplicate playlists." }
+            requireCollectionState(playlistIds.add(id), "The saved local library contains duplicate playlists.")
             val name = properties.requiredValue(prefix + "name")
             val count = properties.readCount(prefix + "tracks.count", MAX_TRACKS)
             val trackIds = ArrayList<String>(count)
@@ -153,15 +203,17 @@ object LibraryStateCodec {
             for (trackIndex in 0 until count) {
                 checkCancelled()
                 val trackId = properties.requiredValue(prefix + "track.$trackIndex")
-                require(trackId in knownTrackIds) {
-                    "The saved local library contains a playlist reference without an audio track."
-                }
-                require(uniqueTrackIds.add(trackId)) {
-                    "The saved local library contains duplicate playlist entries."
-                }
+                requireCollectionState(
+                    trackId in knownTrackIds,
+                    "The saved local library contains a playlist reference without an audio track.",
+                )
+                requireCollectionState(uniqueTrackIds.add(trackId), "The saved local library contains duplicate playlist entries.")
                 trackIds += trackId
             }
-            playlists += Playlist(id, name, trackIds)
+            val artworkPath = properties.getProperty(prefix + "artwork")
+                ?.takeIf(String::isNotBlank)
+                .takeIf { version == VERSION }
+            playlists += Playlist(id, name, trackIds, artworkPath)
         }
 
         val favoriteCount = properties.readCount("favorites.count", MAX_TRACKS)
@@ -169,15 +221,100 @@ object LibraryStateCodec {
         for (index in 0 until favoriteCount) {
             checkCancelled()
             val trackId = properties.requiredValue("favorite.$index")
-            require(trackId in knownTrackIds) {
-                "The saved local library contains a favorite without an audio track."
-            }
-            require(favorites.add(trackId)) {
-                "The saved local library contains duplicate favorites."
-            }
+            requireCollectionState(trackId in knownTrackIds, "The saved local library contains a favorite without an audio track.")
+            requireCollectionState(favorites.add(trackId), "The saved local library contains duplicate favorites.")
         }
 
-        return LibrarySnapshot(tracks, playlists, favorites)
+        val snapshot = LibrarySnapshot(tracks, playlists, favorites)
+        requireStrictPropertyKeys(encoded, snapshot, version, checkCancelled)
+        return snapshot
+    }
+
+    private fun requireStrictPropertyKeys(
+        encoded: String,
+        snapshot: LibrarySnapshot,
+        version: String?,
+        checkCancelled: () -> Unit,
+    ) {
+        val actualKeys = encodedPropertyKeys(encoded, checkCancelled)
+        val expectedKeys = expectedPropertyKeys(snapshot, version)
+        if (actualKeys != expectedKeys) {
+            throw LibraryStateDecodeException(
+                LibraryStateDecodeFailure.MALFORMED_FORMAT,
+                "The saved local library contains duplicate, missing, or unknown fields.",
+            )
+        }
+    }
+
+    private fun encodedPropertyKeys(encoded: String, checkCancelled: () -> Unit): Set<String> {
+        val keys = linkedSetOf<String>()
+        encoded.lineSequence().forEach { line ->
+            checkCancelled()
+            val trimmed = line.trimStart()
+            if (trimmed.isEmpty() || trimmed.startsWith('#') || trimmed.startsWith('!')) return@forEach
+            val trailingSlashes = line.reversed().takeWhile { it == '\\' }.length
+            if (trailingSlashes % 2 != 0) {
+                throw LibraryStateDecodeException(
+                    LibraryStateDecodeFailure.MALFORMED_FORMAT,
+                    "The saved local library contains an incomplete field.",
+                )
+            }
+            val property = try {
+                Properties().apply { load(CancellationCheckingReader(StringReader(line), checkCancelled)) }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: InterruptedException) {
+                throw error
+            } catch (error: Exception) {
+                throw LibraryStateDecodeException(
+                    LibraryStateDecodeFailure.MALFORMED_FORMAT,
+                    "The saved local library contains an invalid field.",
+                )
+            }
+            val key = property.stringPropertyNames().singleOrNull()
+                ?: throw LibraryStateDecodeException(
+                    LibraryStateDecodeFailure.MALFORMED_FORMAT,
+                    "The saved local library contains an invalid field.",
+                )
+            if (!keys.add(key)) {
+                throw LibraryStateDecodeException(
+                    LibraryStateDecodeFailure.MALFORMED_FORMAT,
+                    "The saved local library contains a duplicate field.",
+                )
+            }
+        }
+        return keys
+    }
+
+    private fun expectedPropertyKeys(snapshot: LibrarySnapshot, version: String?): Set<String> =
+        linkedSetOf("version", "tracks.count", "playlists.count", "favorites.count").apply {
+            snapshot.tracks.forEachIndexed { index, track ->
+                val prefix = "track.$index."
+                add(prefix + "id")
+                add(prefix + "title")
+                add(prefix + "artist")
+                add(prefix + "album")
+                add(prefix + "duration")
+                add(prefix + "file")
+                if (track.artworkPath != null) add(prefix + "artwork")
+                if (track.externalImportRequestId != null) add(prefix + "externalRequestId")
+                if (track.externalImportHandoffClaimed) add(prefix + "externalHandoffClaimed")
+                if (track.externalImportHandoffDispatchStarted != null) add(prefix + "externalHandoffDispatchStarted")
+                if (track.externalImportHandoffCompleted) add(prefix + "externalHandoffCompleted")
+            }
+            snapshot.playlists.forEachIndexed { index, playlist ->
+                val prefix = "playlist.$index."
+                add(prefix + "id")
+                add(prefix + "name")
+                if (version == VERSION && playlist.artworkPath != null) add(prefix + "artwork")
+                add(prefix + "tracks.count")
+                playlist.trackIds.indices.forEach { trackIndex -> add(prefix + "track.$trackIndex") }
+            }
+            snapshot.favoriteTrackIds.indices.forEach { index -> add("favorite.$index") }
+        }
+
+    private fun requireCollectionState(condition: Boolean, message: String) {
+        if (!condition) throw LibraryCollectionStateDecodeException(message)
     }
 
     internal fun requireNoDataLoss(stored: LibrarySnapshot, normalized: LibrarySnapshot): LibrarySnapshot {
@@ -218,6 +355,7 @@ object LibraryStateCodec {
             estimate += 256L + playlist.trackIds.size * 32L
             add(playlist.id)
             add(playlist.name)
+            add(playlist.artworkPath.orEmpty())
             playlist.trackIds.forEach(::add)
         }
         snapshot.favoriteTrackIds.forEach(::add)
@@ -226,10 +364,16 @@ object LibraryStateCodec {
 
     private fun Properties.requiredValue(key: String): String =
         getProperty(key)?.takeIf(String::isNotBlank)
-            ?: throw IllegalArgumentException("The saved local library is missing a required field.")
+            ?: throw LibraryStateDecodeException(
+                LibraryStateDecodeFailure.REQUIRED_STRUCTURE,
+                "The saved local library is missing a required field.",
+            )
 
     private fun Properties.presentValue(key: String): String =
-        getProperty(key) ?: throw IllegalArgumentException("The saved local library is missing a required field.")
+        getProperty(key) ?: throw LibraryStateDecodeException(
+            LibraryStateDecodeFailure.REQUIRED_STRUCTURE,
+            "The saved local library is missing a required field.",
+        )
 
     private fun isCanonicalUuid(value: String): Boolean =
         runCatching { UUID.fromString(value).toString() == value }.getOrDefault(false)
@@ -237,7 +381,10 @@ object LibraryStateCodec {
     private fun Properties.readCount(key: String, maximum: Int): Int {
         val count = getProperty(key)?.toIntOrNull()
         return count?.takeIf { it in 0..maximum }
-            ?: throw IllegalArgumentException("The saved local library contains an invalid count.")
+            ?: throw LibraryStateDecodeException(
+                LibraryStateDecodeFailure.COUNT,
+                "The saved local library contains an invalid count.",
+            )
     }
 
     private class CancellationCheckingReader(

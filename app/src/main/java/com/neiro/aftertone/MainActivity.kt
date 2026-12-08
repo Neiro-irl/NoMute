@@ -17,10 +17,16 @@ import androidx.compose.runtime.setValue
 import androidx.core.net.toUri
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.lifecycleScope
+import com.neiro.aftertone.ui.screens.LaunchAnimationSpeed
+import com.neiro.aftertone.ui.screens.LaunchAnimationSpeedRepository
+import com.neiro.aftertone.ui.screens.SharedPreferencesLaunchAnimationSpeedStorage
 import com.neiro.aftertone.ui.theme.AftertonePalette
 import com.neiro.aftertone.ui.theme.AftertoneTheme
 import com.neiro.aftertone.ui.theme.SharedPreferencesThemePreferenceStorage
 import com.neiro.aftertone.ui.theme.ThemeSelectionRepository
+import java.io.File
+import java.io.FileOutputStream
+import java.io.OutputStreamWriter
 import java.util.Locale
 import java.util.UUID
 import kotlinx.coroutines.launch
@@ -206,9 +212,6 @@ internal fun externalAudioOpenIntentFromValues(
     } catch (_: android.os.BadParcelableException) {
         requestIdExtraReadFailed = true
         null
-    } catch (_: ClassCastException) {
-        requestIdExtraReadFailed = true
-        null
     }
     val suppliedId = suppliedExtra?.takeIf(::isCanonicalExternalAudioOpenRequestId)
     return ExternalAudioOpenIntent(
@@ -266,6 +269,12 @@ class MainActivity : ComponentActivity() {
             var selectedPalette by remember(themeRepository) {
                 mutableStateOf(themeRepository.load())
             }
+            val animationSpeedRepository = remember(context.applicationContext) {
+                LaunchAnimationSpeedRepository(SharedPreferencesLaunchAnimationSpeedStorage(context.applicationContext))
+            }
+            var animationSpeed by remember(animationSpeedRepository) {
+                mutableStateOf(animationSpeedRepository.load())
+            }
             AftertoneTheme(palette = selectedPalette) {
                 AftertoneApp(
                     selectedPalette = selectedPalette,
@@ -273,6 +282,14 @@ class MainActivity : ComponentActivity() {
                         if (palette != selectedPalette) {
                             themeRepository.save(palette)
                             selectedPalette = palette
+                        }
+                    },
+                    animationSpeed = animationSpeed,
+                    onAnimationSpeedSelected = { speed ->
+                        val normalizedSpeed = LaunchAnimationSpeed.normalize(speed)
+                        if (normalizedSpeed != animationSpeed) {
+                            animationSpeedRepository.save(normalizedSpeed)
+                            animationSpeed = normalizedSpeed
                         }
                     },
                     externalAudioRequest = pendingExternalAudioRequests.firstOrNull(),
@@ -601,8 +618,40 @@ class MainActivity : ComponentActivity() {
     private fun commitExternalAudioOpenRequestQueue(preferences: SharedPreferences, encoded: String): Boolean =
         preferences.edit().putString(EXTERNAL_AUDIO_OPEN_REQUEST_QUEUE_KEY, encoded).commit()
 
-    private fun backupExternalAudioQueueSnapshot(rawSnapshot: String): Boolean =
-        ExternalAudioOpenRequestQueueSnapshotBackup(filesDir).backup(rawSnapshot)
+    private fun backupExternalAudioQueueSnapshot(rawSnapshot: String): Boolean {
+        if (rawSnapshot.length > MAX_EXTERNAL_AUDIO_QUEUE_QUARANTINE_BYTES ||
+            utf8Size(rawSnapshot) > MAX_EXTERNAL_AUDIO_QUEUE_QUARANTINE_BYTES
+        ) return false
+        var temporaryFile: File? = null
+        return try {
+            val directory = File(filesDir, "external-audio-queue-quarantine")
+            if (!directory.exists() && !directory.mkdirs()) return false
+            val existingBackups = directory.listFiles { file ->
+                file.isFile && file.name.endsWith(".snapshot")
+            } ?: return false
+            if (existingBackups.any { backup ->
+                    backup.length() <= MAX_EXTERNAL_AUDIO_QUEUE_QUARANTINE_BYTES &&
+                        runCatching { backup.readText(Charsets.UTF_8) == rawSnapshot }.getOrDefault(false)
+                }
+            ) return true
+            if (existingBackups.size >= MAX_EXTERNAL_AUDIO_QUEUE_QUARANTINE_SNAPSHOTS) return false
+            val temporary = File.createTempFile("queue-", ".tmp", directory)
+            temporaryFile = temporary
+            val backupFile = File(directory, "queue-${UUID.randomUUID()}.snapshot")
+            FileOutputStream(temporary).use { output ->
+                OutputStreamWriter(output, Charsets.UTF_8).use { writer ->
+                    writer.write(rawSnapshot)
+                    writer.flush()
+                    output.fd.sync()
+                }
+            }
+            temporary.renameTo(backupFile)
+        } catch (_: Exception) {
+            false
+        } finally {
+            temporaryFile?.delete()
+        }
+    }
 
     private fun restoreExternalAudioRequests(state: Bundle): List<ExternalAudioOpenRequest>? {
         val requestIds = state.getStringArrayList(STATE_EXTERNAL_AUDIO_IDS)
