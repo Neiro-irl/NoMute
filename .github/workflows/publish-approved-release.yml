@@ -38,11 +38,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag }}
+          APPROVED_COMMIT: fde9c0ce1e637e56536642ff1e9c1132ce467efd
         shell: bash
         run: |
           set -euo pipefail
           test "$RELEASE_TAG" = 'v1.0.78'
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$GITHUB_REF" = 'refs/heads/main'
+          test "$(git rev-parse HEAD)" = "$APPROVED_COMMIT"
+          current_main_sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq '.sha')"
+          test "$current_main_sha" = "$GITHUB_SHA"
           printf '%s  %s\n' \
             'b13b63781a414f03c3b1a65aaaaa570d6f5bef71f3676842f2f6c7a5925bef06' \
             'SOURCE-MANIFEST-v1.0.78.sha256' | sha256sum --check
@@ -55,27 +59,60 @@ jobs:
             refs="$(git ls-remote origin "$tag_ref" "$peeled_ref")"
             direct="$(printf '%s\n' "$refs" | awk -v ref="$tag_ref" '$2 == ref { print $1 }')"
             peeled="$(printf '%s\n' "$refs" | awk -v ref="$peeled_ref" '$2 == ref { print $1 }')"
-            test "${peeled:-$direct}" = "$GITHUB_SHA"
+            test "${peeled:-$direct}" = "$APPROVED_COMMIT"
           }
 
           check_remote_tag
 
-          release_api="repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG"
-          release_id="$(gh api "$release_api" --jq '.id')"
-          test "$(gh api "$release_api" --jq '.draft')" = 'true'
-          test "$(gh api "$release_api" --jq '.tag_name')" = "$RELEASE_TAG"
+          releases_api="repos/$GITHUB_REPOSITORY/releases"
+          release_pages="$(gh api --paginate --slurp "$releases_api?per_page=100")"
+          matching_releases="$(printf '%s\n' "$release_pages" | jq -c --arg tag "$RELEASE_TAG" 'add | map(select(.tag_name == $tag))')"
+          expected_body="$(printf '%s\n\n%s' 'NoMute 1.0.78' 'Reviewed APK and checksum. Verify the downloaded APK with the attached checksum file.')"
+          match_count="$(printf '%s\n' "$matching_releases" | jq 'length')"
+          if [ "$match_count" -gt 1 ]; then
+            echo 'Multiple releases claim the approved tag; refusing to choose one.' >&2
+            exit 1
+          elif [ "$match_count" -eq 1 ]; then
+            release_id="$(printf '%s\n' "$matching_releases" | jq -r '.[0].id')"
+          else
+            create_payload="$RUNNER_TEMP/create-approved-release.json"
+            jq -n \
+              --arg tag "$RELEASE_TAG" \
+              --arg commit "$APPROVED_COMMIT" \
+              --arg name 'NoMute 1.0.78' \
+              --arg body "$expected_body" \
+              '{tag_name:$tag,target_commitish:$commit,name:$name,body:$body,draft:true,prerelease:false}' \
+              > "$create_payload"
+            created_release="$(gh api --method POST "$releases_api" --input "$create_payload")"
+            release_id="$(printf '%s\n' "$created_release" | jq -r '.id')"
+          fi
+          test -n "$release_id"
+
+          release_api="repos/$GITHUB_REPOSITORY/releases/$release_id"
+          release_json="$(gh api "$release_api")"
+          test "$(printf '%s\n' "$release_json" | jq -r '.id')" = "$release_id"
+          test "$(printf '%s\n' "$release_json" | jq -r '.tag_name')" = "$RELEASE_TAG"
+          test "$(printf '%s\n' "$release_json" | jq -r '.name')" = 'NoMute 1.0.78'
+          test "$(printf '%s\n' "$release_json" | jq -r '.draft')" = 'true'
+          test "$(printf '%s\n' "$release_json" | jq -r '.prerelease')" = 'false'
+          test "$(printf '%s\n' "$release_json" | jq -r '.body')" = "$expected_body"
 
           expected_assets="$(printf '%s\n' 'NoMute.apk' 'NoMute.apk.sha256' | sort)"
-          actual_assets="$(gh api "$release_api" --jq '.assets[].name' | sort)"
+          actual_assets="$(printf '%s\n' "$release_json" | jq -r '.assets[].name' | sort)"
           test "$actual_assets" = "$expected_assets"
+          apk_asset_id="$(printf '%s\n' "$release_json" | jq -r '.assets[] | select(.name == "NoMute.apk") | .id')"
+          checksum_asset_id="$(printf '%s\n' "$release_json" | jq -r '.assets[] | select(.name == "NoMute.apk.sha256") | .id')"
+          test -n "$apk_asset_id"
+          test -n "$checksum_asset_id"
 
           asset_dir="$RUNNER_TEMP/nomute-approved-release-final"
           mkdir -p "$asset_dir"
-          gh release download "$RELEASE_TAG" \
-            --repo "$GITHUB_REPOSITORY" \
-            --pattern 'NoMute.apk' \
-            --pattern 'NoMute.apk.sha256' \
-            --dir "$asset_dir"
+          gh api -H 'Accept: application/octet-stream' \
+            "repos/$GITHUB_REPOSITORY/releases/assets/$apk_asset_id" \
+            > "$asset_dir/NoMute.apk"
+          gh api -H 'Accept: application/octet-stream' \
+            "repos/$GITHUB_REPOSITORY/releases/assets/$checksum_asset_id" \
+            > "$asset_dir/NoMute.apk.sha256"
 
           expected_sha256='d8e2359d72135f28008fae2cc0874554df59812471365f54a03e760dcbba52da'
           test "$(sha256sum "$asset_dir/NoMute.apk" | cut -d ' ' -f 1)" = "$expected_sha256"
@@ -83,15 +120,20 @@ jobs:
           (cd "$asset_dir" && sha256sum --check NoMute.apk.sha256)
           sidecar_sha256="$(sha256sum "$asset_dir/NoMute.apk.sha256" | cut -d ' ' -f 1)"
 
-          latest_release_id="$(gh api "$release_api" --jq '.id')"
-          test "$latest_release_id" = "$release_id"
-          test "$(gh api "$release_api" --jq '.draft')" = 'true'
-          test "$(gh api "$release_api" --jq '.tag_name')" = "$RELEASE_TAG"
-          latest_assets="$(gh api "$release_api" --jq '.assets[].name' | sort)"
+          latest_release_json="$(gh api "$release_api")"
+          test "$(printf '%s\n' "$latest_release_json" | jq -r '.id')" = "$release_id"
+          test "$(printf '%s\n' "$latest_release_json" | jq -r '.tag_name')" = "$RELEASE_TAG"
+          test "$(printf '%s\n' "$latest_release_json" | jq -r '.name')" = 'NoMute 1.0.78'
+          test "$(printf '%s\n' "$latest_release_json" | jq -r '.draft')" = 'true'
+          test "$(printf '%s\n' "$latest_release_json" | jq -r '.prerelease')" = 'false'
+          test "$(printf '%s\n' "$latest_release_json" | jq -r '.body')" = "$expected_body"
+          latest_assets="$(printf '%s\n' "$latest_release_json" | jq -r '.assets[].name' | sort)"
           test "$latest_assets" = "$expected_assets"
-          test "$(gh api "$release_api" --jq '.assets[] | select(.name == "NoMute.apk") | .digest')" = "sha256:$expected_sha256"
-          test "$(gh api "$release_api" --jq '.assets[] | select(.name == "NoMute.apk.sha256") | .digest')" = "sha256:$sidecar_sha256"
+          test "$(printf '%s\n' "$latest_release_json" | jq -r '.assets[] | select(.name == "NoMute.apk") | .digest')" = "sha256:$expected_sha256"
+          test "$(printf '%s\n' "$latest_release_json" | jq -r '.assets[] | select(.name == "NoMute.apk.sha256") | .digest')" = "sha256:$sidecar_sha256"
           check_remote_tag
+          current_main_sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq '.sha')"
+          test "$current_main_sha" = "$GITHUB_SHA"
 
           publish_payload="$RUNNER_TEMP/publish-release.json"
           printf '{"draft":false,"make_latest":"true"}\n' > "$publish_payload"
@@ -99,4 +141,4 @@ jobs:
             "repos/$GITHUB_REPOSITORY/releases/$release_id" \
             --input "$publish_payload" \
             --jq '.html_url'
-          echo 'Published the existing owner-approved draft after source, tag, and APK hash verification.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Published the owner-approved draft after source, tag, asset, APK and checksum verification.' >> "$GITHUB_STEP_SUMMARY"
